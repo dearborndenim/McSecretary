@@ -30,6 +30,9 @@ export interface OpenPoLine {
   sku: string;
   name: string;
   unit: string | null;
+  /** kanban's order unit code (`bag`, `roll`, …) and stock units per order unit; absent until kanban lists them. */
+  order_unit?: string | null;
+  units_per_order_unit?: number | null;
   quantity: number;
   received_quantity: number;
 }
@@ -48,16 +51,48 @@ export interface ReceiptLine {
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
+/** The forms of each unit word, as kanban-purchaser's services/units.ts reads them. */
+const UNIT_FORMS: Record<string, string[]> = {
+  rolls: ['roll', 'rolls', 'rl', 'rls'],
+  yards: ['yard', 'yards', 'yd', 'yds'],
+  units: ['unit', 'units', 'ea', 'each', 'pc', 'pcs', 'piece', 'pieces'],
+  boxes: ['box', 'boxes', 'bx'],
+  cones: ['cone', 'cones', 'cn', 'spool', 'spools'],
+  bags: ['bag', 'bags', 'bg'],
+};
+
+const unitKey = (u: string) => u.trim().toLowerCase().replace(/\.$/, '');
+
+/** Does the unit word name the stored unit code? A word outside the table matches only itself. */
+function unitIs(word: string, code: string | null | undefined): boolean {
+  if (!code) return false;
+  const w = unitKey(word);
+  const c = unitKey(code);
+  return (Object.hasOwn(UNIT_FORMS, w) ? UNIT_FORMS[w]! : [w]).includes(c);
+}
+
+/** The order unit when kanban gave both fields, else null. */
+function orderUnitOf(line: OpenPoLine): { unit: string; per: number } | null {
+  const per = line.units_per_order_unit;
+  if (!line.order_unit || typeof per !== 'number' || !Number.isFinite(per) || per <= 0) return null;
+  return { unit: line.order_unit, per };
+}
+
 /**
  * A receipt against the open PO: any quantity runs. Each line received short
  * of, or over, its open quantity (ordered − already received) yields one
  * sentence for Robert. A line named twice is summed. A line not on the PO, a
- * SKU on several lines, or a unit other than the line's own (yards are not
- * rolls) is refused: those cannot be matched or compared safely.
+ * SKU on several lines, or a unit that is neither the line's stock unit nor its
+ * order unit (yards are not rolls) is refused: those cannot be matched or
+ * compared safely. A unit word matches kanban's unit codes as kanban reads
+ * them (`yards` = yd, `units` = EA, `bags` = bag); a quantity in the order unit
+ * is compared × units_per_order_unit. The body sent to kanban is unchanged.
  */
 export function checkPoReceipt(po: OpenPo, lines: ReceiptLine[]): LimitCheck {
   const n = String(po.po_number);
   const totals = new Map<OpenPoLine, number>();
+  /** Order units received per line, when any entry for it came in order units. */
+  const packs = new Map<OpenPoLine, number>();
   for (const l of lines) {
     let hit: OpenPoLine | undefined;
     if (l.line_id !== undefined) {
@@ -70,20 +105,35 @@ export function checkPoReceipt(po: OpenPo, lines: ReceiptLine[]): LimitCheck {
       if (hits.length > 1) return { ok: false, reason: `SKU ${l.sku} is on ${hits.length} lines of PO ${n}; name the line_id. Nothing was received.`, detail: { po_number: n } };
       hit = hits[0]!;
     }
-    if (l.unit !== undefined && (hit.unit ?? '').toLowerCase() !== l.unit.toLowerCase()) {
-      return { ok: false, reason: `PO ${n} counts ${hit.name} in ${hit.unit ?? 'its own unit'}, not ${l.unit}; give the quantity in ${hit.unit ?? 'that unit'}. Nothing was received.`, detail: { po_number: n } };
+    // A unit word names the line's stock unit (as is) or, when kanban lists it, its order unit (× units per order unit).
+    let stockQty = l.quantity;
+    const ou = orderUnitOf(hit);
+    if (l.unit !== undefined && !unitIs(l.unit, hit.unit)) {
+      if (!ou || !unitIs(l.unit, ou.unit)) {
+        const also = ou ? ` (or ${ou.unit} of ${fmtQty(ou.per)})` : '';
+        return { ok: false, reason: `PO ${n} counts ${hit.name} in ${hit.unit ?? 'its own unit'}${also}, not ${l.unit}. Nothing was received.`, detail: { po_number: n } };
+      }
+      stockQty = round2(l.quantity * ou.per);
+      packs.set(hit, round2((packs.get(hit) ?? 0) + l.quantity));
     }
-    totals.set(hit, round2((totals.get(hit) ?? 0) + l.quantity));
+    totals.set(hit, round2((totals.get(hit) ?? 0) + stockQty));
   }
   const flags: string[] = [];
   const checked: Record<string, unknown>[] = [];
   for (const [line, got] of totals) {
     const open = Math.max(0, round2(line.quantity - line.received_quantity));
-    checked.push({ line_id: line.line_id, sku: line.sku, ordered: line.quantity, received_before: line.received_quantity, open, receiving: got });
+    const inPacks = packs.get(line);
+    checked.push({ line_id: line.line_id, sku: line.sku, ordered: line.quantity, received_before: line.received_quantity, open, receiving: got,
+      ...(inPacks !== undefined ? { receiving_order_units: inPacks, order_unit: line.order_unit, units_per_order_unit: line.units_per_order_unit } : {}) });
     const still = line.received_quantity > 0 ? ` still open (${fmtQty(line.quantity)} ordered)` : ' ordered';
     const shown = line.received_quantity > 0 ? open : line.quantity;
-    if (got < open) flags.push(`We only got ${fmtQty(got)} of the ${fmtQty(shown)} ${line.name}${still} on PO ${n}.`);
-    if (got > open) flags.push(`We got ${fmtQty(got)} of the ${fmtQty(shown)} ${line.name}${still} on PO ${n}.`);
+    // A line received in order units shows the converted count in the stock unit, and the packs it came from.
+    const u = inPacks !== undefined && line.unit ? ` ${line.unit}` : '';
+    const from = inPacks !== undefined
+      ? ` (${Math.abs(round2(inPacks * line.units_per_order_unit!) - got) < 0.01 ? '' : 'including '}${fmtQty(inPacks)} ${line.order_unit} of ${fmtQty(line.units_per_order_unit!)})`
+      : '';
+    if (got < open) flags.push(`We only got ${fmtQty(got)}${u}${from} of the ${fmtQty(shown)}${u} ${line.name}${still} on PO ${n}.`);
+    if (got > open) flags.push(`We got ${fmtQty(got)}${u}${from} of the ${fmtQty(shown)}${u} ${line.name}${still} on PO ${n}.`);
   }
   return { ok: true, flags, detail: { po_number: n, lines: checked } };
 }
@@ -101,6 +151,8 @@ export function findOpenPo(body: unknown, poId: string): OpenPo | null {
       sku: l.sku,
       name: typeof l.name === 'string' && l.name ? l.name : l.sku,
       unit: typeof l.unit === 'string' ? l.unit : null,
+      order_unit: typeof l.order_unit === 'string' && l.order_unit ? l.order_unit : null,
+      units_per_order_unit: typeof l.units_per_order_unit === 'number' ? l.units_per_order_unit : null,
       quantity: l.quantity,
       received_quantity: typeof l.received_quantity === 'number' ? l.received_quantity : 0,
     });

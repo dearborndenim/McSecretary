@@ -738,6 +738,30 @@ describe('OPERATOR direct-action limits (spec 2026-10-27, Robert\'s numbers)', (
     const unit = checkPoReceipt(po, [{ line_id: 41, quantity: 5, unit: 'boxes' }]);
     expect(!unit.ok && unit.reason).toMatch(/counts zippers in units, not boxes/);
   });
+
+  // Regression (2026-12-02): kanban lists a line's unit as its code (yd, EA, roll), never the staff word, so every unit was refused.
+  const coded: OpenPo = { id: 9, po_number: 1035, lines: [
+    { line_id: 51, sku: 'DEN-14', name: '14oz Indigo', unit: 'yd', quantity: 700, received_quantity: 0 },
+    { line_id: 52, sku: 'ZIP-45-6-NV', name: 'Zipper #4.5 6in Navy', unit: 'EA', quantity: 4000, received_quantity: 0 },
+    { line_id: 53, sku: 'ZIP-45-6-NV-B', name: 'Zipper #4.5 6in Navy', unit: 'EA', order_unit: 'bag', units_per_order_unit: 100, quantity: 4000, received_quantity: 0 },
+    { line_id: 54, sku: 'DEN-14-R', name: '14oz Indigo', unit: 'yd', order_unit: 'roll', units_per_order_unit: 70, quantity: 700, received_quantity: 0 },
+  ] };
+
+  it('reads a unit word against kanban unit codes and order units', () => {
+    expect(checkPoReceipt(coded, [{ line_id: 51, quantity: 700, unit: 'yards' }])).toMatchObject({ ok: true, flags: [] });
+    expect(checkPoReceipt(coded, [{ line_id: 52, quantity: 4000, unit: 'units' }])).toMatchObject({ ok: true, flags: [] });
+    expect(checkPoReceipt(coded, [{ line_id: 53, quantity: 40, unit: 'bags' }])).toMatchObject({ ok: true, flags: [] });
+    const noOrderUnit = checkPoReceipt(coded, [{ line_id: 52, quantity: 40, unit: 'bags' }]);
+    expect(!noOrderUnit.ok && noOrderUnit.reason).toBe('PO 1035 counts Zipper #4.5 6in Navy in EA, not bags. Nothing was received.');
+    const wrong = checkPoReceipt(coded, [{ line_id: 53, quantity: 2, unit: 'rolls' }]);
+    expect(!wrong.ok && wrong.reason).toBe('PO 1035 counts Zipper #4.5 6in Navy in EA (or bag of 100), not rolls. Nothing was received.');
+    expect(checkPoReceipt(coded, [{ line_id: 54, quantity: 9, unit: 'rolls' }]))
+      .toMatchObject({ ok: true, flags: ['We only got 630 yd (9 roll of 70) of the 700 yd 14oz Indigo ordered on PO 1035.'] });
+    expect(checkPoReceipt(coded, [{ line_id: 53, quantity: 30, unit: 'bags' }]))
+      .toMatchObject({ ok: true, flags: ['We only got 3000 EA (30 bag of 100) of the 4000 EA Zipper #4.5 6in Navy ordered on PO 1035.'] });
+    expect(checkPoReceipt(coded, [{ line_id: 53, quantity: 30 }]))
+      .toMatchObject({ ok: true, flags: ['We only got 30 of the 4000 Zipper #4.5 6in Navy ordered on PO 1035.'] });
+  });
 });
 
 describe('operator_action_audit migration: idempotency_key unique per poster (review #1)', () => {
