@@ -249,14 +249,17 @@ async function readPath(d: GrokActionDeps, brand: BrandConfig, hand: string, pat
   }
 }
 
-/** A hand's non-2xx (or no answer) as an outcome: 4xx = the service refused the params, else a failure. */
-function handProblem(hand: string, a: HandAnswer, what: string): Outcome {
+/**
+ * A hand's non-2xx (or no answer) as an outcome: 4xx = the service refused the params, else a failure.
+ * `escalateRefused` false (catalogue operator.escalate_refused): a 4xx files no work order.
+ */
+function handProblem(hand: string, a: HandAnswer, what: string, escalateRefused = true): Outcome {
   if (!a.ok) return failed(`Could not ${what}: ${a.error}.`, { hand_status: null, hand_text: null });
   const body = parseBody(a.text);
   const detail = refusalDetail(body);
   const text = cap(a.text, HAND_RESPONSE_CAP);
   if (a.status >= 400 && a.status < 500) {
-    return refused(`The ${label(hand)} refused: ${detail}`, { escalate: 'invalid_params', hand_status: a.status, hand_text: text });
+    return refused(`The ${label(hand)} refused: ${detail}`, { escalate: escalateRefused ? 'invalid_params' : null, hand_status: a.status, hand_text: text });
   }
   return failed(`The ${label(hand)} answered ${a.status}: ${detail}`, { hand_status: a.status, hand_text: text });
 }
@@ -327,7 +330,9 @@ async function runWrite(
   } catch (err) {
     answer = { ok: false, error: err instanceof Error ? `${err.name}: ${err.message}` : String(err) };
   }
-  if (!answer.ok || answer.status < 200 || answer.status >= 300) return handProblem(action.hand, answer, `reach the ${label(action.hand)}`);
+  if (!answer.ok || answer.status < 200 || answer.status >= 300) {
+    return handProblem(action.hand, answer, `reach the ${label(action.hand)}`, action.operator?.escalate_refused !== false);
+  }
   return { status: 'ok', reason: null, result: parseBody(answer.text), hand_status: answer.status, hand_text: cap(answer.text, HAND_RESPONSE_CAP) };
 }
 

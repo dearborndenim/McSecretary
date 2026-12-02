@@ -157,7 +157,7 @@
       "summary": "Receive {lines} on vendor PO {po_id}"
     },
     "stock_receive": {
-      "operator": true,
+      "operator": { "escalate_refused": false },
       "kind": "write",
       "description": "Receive something that arrived with no vendor PO: a contract customer's own fabric or trims (Vermont Flannel sends theirs; set owner), or a walk-in purchase. Never for goods on one of our vendor POs: use vendor_po_receive for those. Fabric is in yards, from the packing list or the roll tags, never worked out from rolls or weight. If the item matches several, the reply lists the candidates; ask which one and send it again.",
       "params": {
@@ -186,11 +186,12 @@
       "reversible": false,
       "cost_usd": 0,
       "level_required": 1,
+      "initial_level": 2,
       "expires_hours": 24,
       "summary": "Receive {quantity} {unit} of {item} (no PO)"
     },
     "stock_count": {
-      "operator": true,
+      "operator": { "escalate_refused": false },
       "kind": "write",
       "description": "Record a shelf count of one item. Kanban sets on hand to the count; cuts recorded after the count day are kept. A count replaces the number, so use it for a count, never for a delivery.",
       "params": {
@@ -219,6 +220,7 @@
       "reversible": false,
       "cost_usd": 0,
       "level_required": 1,
+      "initial_level": 2,
       "expires_hours": 24,
       "summary": "Count {item}: {counted} {unit}"
     },

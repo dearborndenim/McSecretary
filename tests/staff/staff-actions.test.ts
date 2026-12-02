@@ -135,6 +135,7 @@ describe('staff-action catalogue validator (spec §5)', () => {
     ['an array count outside the summary', (c: any) => { c.actions.set.params.pos = arrayParam; c.actions.set.body.n = '{#pos}'; }, /\{#pos\} is not a declared/],
     ['an array field the items do not declare', (c: any) => { c.actions.set.params.pos = arrayParam; c.actions.set.summary = 'Set {pos.vendor}'; }, /\{pos\.vendor\} is not a declared/],
     ['an array count of a scalar param', (c: any) => { c.actions.set.summary = 'Set {#sku}'; }, /\{#sku\} is not a declared/],
+    ['a non-boolean operator.escalate_refused', (c: any) => { c.actions.set.operator = { escalate_refused: 'no' }; }, /operator\.escalate_refused must be true or false/],
   ])('rejects %s', (_label, mutate, err) => {
     const c = base();
     mutate(c);
@@ -361,6 +362,7 @@ describe('stock intake from a photo (spec 2026-12-01 receiving by photo)', () =>
     const action = cat.actions.stock_receive!;
     expect([action.hand, action.method, action.path, action.reversible, action.cost_usd, action.level_required, action.expires_hours, !!action.operator])
       .toEqual(['kanban-purchaser', 'POST', '/api/integration/stock/receive', false, 0, 1, 24, true]);
+    expect(action.initial_level).toBe(2); // no Telegram card: runs at level 2 and reports
     const v = validateParams(action, { item: 'Upstate flannel', quantity: 1297.6, unit: 'yards', owner: 'VFC', received_on: '2026-11-09' });
     const r = buildWriteProposal(action, (v as any).values, olivier(), brand, 'photo of the packing list', NOW) as any;
     expect(r.built.input.action_payload).toEqual({
@@ -375,6 +377,7 @@ describe('stock intake from a photo (spec 2026-12-01 receiving by photo)', () =>
     const action = cat.actions.stock_count!;
     expect([action.hand, action.method, action.path, action.reversible, action.cost_usd, action.level_required, action.expires_hours, !!action.operator])
       .toEqual(['kanban-purchaser', 'POST', '/api/integration/stock/count', false, 0, 1, 24, true]);
+    expect(action.initial_level).toBe(2); // no Telegram card: runs at level 2 and reports
     const v = validateParams(action, { item: 'brown Carr', counted: 800, unit: 'yards', counted_on: '2026-11-10' });
     const r = buildWriteProposal(action, (v as any).values, olivier(), brand, 'we have 800 yards of the brown Carr', NOW) as any;
     expect(r.built.input.action_payload).toEqual({
@@ -834,6 +837,28 @@ describe('OPERATOR grok_action → action_result (spec 2026-10-27)', () => {
     const row = getAuditById(db, r.audit_id)!;
     expect([row.person, row.user_id, row.origin_bot, row.via, row.request_id, row.status, row.hand_status])
       .toEqual(['k@dd.com', 'kristina', 'kristina-assistant', 'grok-operator', 'OP-1', 'ok', 200]);
+  });
+
+  it("a kanban 4xx on stock_receive is refused with the candidates and files no work order; material_request's still does; a 500 still does", async () => {
+    registerOriginBot(db, 'kristina-assistant', 'k@dd.com', 'stock_receive,material_request', NOW);
+    const ambiguous = () => new Response(JSON.stringify({ error: 'ambiguous', candidates: [
+      { sku: 'VFC-EVERGREEN', name: 'Evergreen Flannel', unit: 'yd', owner: 'VFC' },
+      { sku: 'EVERGREEN-FL', name: 'Evergreen Flannel', unit: 'yd', owner: 'MMI' },
+    ] }), { status: 409 });
+    answers['POST kp /api/integration/stock/receive'] = ambiguous;
+    answers['POST kp /api/integration/requests'] = ambiguous;
+    const receive = { action: 'stock_receive', params: { item: 'Evergreen', quantity: 120, unit: 'yards' } };
+    const r = (await post({ idempotency_key: 's1', ...receive }).done)!;
+    expect([r.status, r.reason]).toEqual(['refused',
+      'The purchasing system refused: ambiguous — candidates: Evergreen Flannel (VFC-EVERGREEN, owner VFC); Evergreen Flannel (EVERGREEN-FL, owner MMI)']);
+    expect(events('grok_report')).toEqual([]);
+    const m = (await post({ idempotency_key: 'm1', action: 'material_request', params: { material: 'Evergreen', quantity: 2, unit: 'rolls', reason: 'low' } }).done)!;
+    expect(m.status).toBe('refused');
+    expect(events('grok_report')).toHaveLength(1);
+    answers['POST kp /api/integration/stock/receive'] = () => new Response('{"error":"boom"}', { status: 500 });
+    const f = (await post({ idempotency_key: 's2', ...receive }).done)!;
+    expect(f.status).toBe('failed');
+    expect(events('grok_report')).toHaveLength(2);
   });
 
   it('maps a named location: recount at the factory, transfer by from/to keys or aliases, with allow_over on receipts', async () => {

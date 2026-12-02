@@ -90,6 +90,10 @@ export interface StaffAction {
  *   (src/staff/po-lookup.ts).
  * - description: what the action does on this path, when it differs from the
  *   Telegram description (the OPERATOR contract text for that action).
+ * - escalate_refused: false = a hand's 4xx is answered `refused` to the bot and
+ *   files no needs_claude work order (stock_receive/stock_count: the bot asks the
+ *   person and resends, so a desk booking too would book one delivery twice).
+ *   Absent = true. A 5xx, timeout or no answer still escalates.
  */
 export interface OperatorSpec {
   params: Record<string, ParamSpec>;
@@ -100,6 +104,7 @@ export interface OperatorSpec {
   path?: string;
   answer?: OperatorAnswer;
   description?: string;
+  escalate_refused?: boolean;
 }
 
 export const OPERATOR_ANSWERS = ['open_pos'] as const;
@@ -414,7 +419,7 @@ function parseAction(id: string, raw: unknown): StaffAction {
   return action;
 }
 
-const OPERATOR_KEYS = new Set(['params', 'omit', 'locations', 'body', 'levels_by_location', 'path', 'answer', 'description']);
+const OPERATOR_KEYS = new Set(['params', 'omit', 'locations', 'body', 'levels_by_location', 'path', 'answer', 'description', 'escalate_refused']);
 
 function parseOperator(where: string, raw: unknown, action: StaffAction, kind: 'read' | 'write'): OperatorSpec {
   const spec: OperatorSpec = { params: {}, omit: [], locations: [] };
@@ -461,6 +466,10 @@ function parseOperator(where: string, raw: unknown, action: StaffAction, kind: '
   if (raw.description !== undefined) {
     if (typeof raw.description !== 'string' || !raw.description.trim()) fail(where, 'operator.description must be text');
     spec.description = raw.description;
+  }
+  if (raw.escalate_refused !== undefined) {
+    if (typeof raw.escalate_refused !== 'boolean') fail(where, 'operator.escalate_refused must be true or false');
+    spec.escalate_refused = raw.escalate_refused;
   }
   if (action.switch && spec.omit.includes(action.switch.param) && !spec.body) fail(where, 'operator omits the switch param, so it needs its own body');
   if (action.switch && spec.body && !spec.omit.includes(action.switch.param)) fail(where, 'operator.body replaces the switch body; omit the switch param too');
