@@ -378,10 +378,13 @@ async function handleMissedDeliveryCheck(): Promise<void> {
   try { spineWake?.('grok_task_chief', id); } catch (err) { console.error('Missed delivery wake failed:', err); }
 }
 
+/** When this process started watching: the OS watch says "silent" only after watching 15 minutes itself. */
+const OS_WATCH_STARTED_AT = new Date().toISOString();
+
 /** Every 5 min: the Mac mini watch (Company OS 0.3). One notice to Chief when its snapshots stop for 15 min, one when they return; silent before the first snapshot. */
 async function handleOsWatch(): Promise<void> {
   try {
-    const id = runOsWatch(db, new Date().toISOString());
+    const id = runOsWatch(db, new Date().toISOString(), OS_WATCH_STARTED_AT);
     if (id === null) return;
     console.log(`OS watch: notice to Chief (event #${id})`);
     try { spineWake?.('grok_task_chief', id); } catch (err) { console.error('OS watch wake failed:', err); }
