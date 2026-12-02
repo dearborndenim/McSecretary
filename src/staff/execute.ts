@@ -308,6 +308,15 @@ export function buildWriteProposal(
 /** One line out of a hand's refusal body: `error`, the candidates to pick from, the SKU class. */
 export function refusalDetail(body: unknown, fallback?: string): string {
   if (isObj(body)) {
+    // kanban's 409 similar (items, stock/receive, stock/count): close items exist; book to one or confirm_new.
+    if (body.error === 'similar' && Array.isArray(body.candidates) && body.candidates.length > 0) {
+      const close = body.candidates.slice(0, 8).map((c) => {
+        if (!isObj(c)) return String(c);
+        const head = [c.sku, c.name].filter((v) => typeof v === 'string' && v).join(' ');
+        return typeof c.owner === 'string' && c.owner ? `${head} (${c.owner})` : head;
+      });
+      return cap(`Kanban already has something close: ${close.join(', ')}. Book to one of these, or send again with confirm_new true if it is a different item.`, DETAIL_CAP);
+    }
     const parts: string[] = [];
     // cs-desk's 409s: a merged ticket names the survivor; a ticket with no customer address cannot be answered.
     if (body.error === 'merged' && (typeof body.into === 'number' || typeof body.into === 'string')) {

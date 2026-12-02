@@ -2,9 +2,9 @@
   "_comment": "Staff-action catalogue (staff access spec docs/superpowers/specs/2026-10-08-staff-access-design.md §5). Validated at boot by src/staff/catalogue.ts; a malformed entry stops the boot. {name} placeholders come only from validated params and bindings. 'customer order' = a customer's purchase order TO Dearborn Denim (purchase-order-receiver); 'vendor PO' = our purchase order TO a vendor (kanban-purchaser). 'ticket' = a cs-desk customer-service ticket (a retail customer's email thread), never either kind of PO.",
   "groups": {
     "store": ["inventory_lookup", "pos_status", "store_inventory_set", "inventory_transfer", "ops_note"],
-    "receiving": ["vendor_po_lookup", "inventory_lookup", "vendor_po_receive", "stock_receive", "stock_count", "material_request", "pickup_status", "pickup_mark_ready", "ops_note"],
+    "receiving": ["vendor_po_lookup", "inventory_lookup", "vendor_po_receive", "stock_receive", "stock_count", "item_create", "material_request", "pickup_status", "pickup_mark_ready", "ops_note"],
     "floor-lead": ["production_lookup", "customer_order_lookup", "material_request", "ops_note"],
-    "office": ["vendor_po_lookup", "vendor_po_waiting", "customer_order_lookup", "inventory_lookup", "pos_status", "production_lookup", "material_request", "vendor_po_draft", "pickup_status", "pickup_mark_ready", "pickup_reschedule", "ops_note", "ap_aging", "ap_bills_due", "ap_vendor_status", "ap_exceptions", "ap_pay_run_waiting", "ap_bill_hold", "ap_bill_release"],
+    "office": ["vendor_po_lookup", "vendor_po_waiting", "customer_order_lookup", "inventory_lookup", "pos_status", "production_lookup", "material_request", "vendor_po_draft", "item_create", "pickup_status", "pickup_mark_ready", "pickup_reschedule", "ops_note", "ap_aging", "ap_bills_due", "ap_vendor_status", "ap_exceptions", "ap_pay_run_waiting", "ap_bill_hold", "ap_bill_release"],
     "driver": ["pickup_status", "pickup_collected", "ops_note"],
     "cs": ["cs_my_queue", "cs_search", "cs_ticket", "cs_reply", "cs_note", "cs_close", "cs_assign_me", "ops_note"]
   },
@@ -159,12 +159,17 @@
     "stock_receive": {
       "operator": { "escalate_refused": false },
       "kind": "write",
-      "description": "Receive something that arrived with no vendor PO: a contract customer's own fabric or trims (Vermont Flannel sends theirs; set owner), or a walk-in purchase. Never for goods on one of our vendor POs: use vendor_po_receive for those. Fabric is in yards, from the packing list or the roll tags, never worked out from rolls or weight. If the item matches several, the reply lists the candidates; ask which one and send it again.",
+      "description": "Receive something that arrived with no vendor PO: a contract customer's own fabric or trims (Vermont Flannel sends theirs; set owner), or a walk-in purchase. Never for goods on one of our vendor POs: use vendor_po_receive for those. Fabric is in yards, from the packing list or the roll tags, never worked out from rolls or weight. If the item matches several, the reply lists the candidates; ask which one and send it again. An item kanban has never seen is added and booked in the same step when new_category is sent; if the reply lists similar items, book to one of them, or send again with confirm_new true when the person says it is a different item.",
       "params": {
         "item": { "type": "string", "required": true, "max": 200, "description": "The item as the paper names it, e.g. \"Upstate flannel\"." },
         "quantity": { "type": "number", "required": true, "min": 0.01, "max": 99999, "description": "How much arrived." },
-        "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones"], "description": "Unit of the quantity." },
+        "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "Unit of the quantity." },
         "owner": { "type": "string", "max": 40, "description": "The customer's code when the goods are the customer's own, e.g. \"VFC\" for Vermont Flannel; leave out for our own." },
+        "new_category": { "type": "string", "max": 60, "description": "Send this whenever you can tell what kind of thing it is (Fabric, Thread, Zippers, Trim, Rivets, Buttons, Labels, Packaging or Supplies; another word when none fits); an item kanban has never seen is then added and booked in this same step." },
+        "new_vendor": { "type": "string", "max": 200, "description": "Who it came from, as the paper says; used only when the item is new." },
+        "new_pack_unit": { "type": "enum", "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "When the item is new and comes in packs: the pack, e.g. bags for zippers in bags of 100. Send with new_pack_size." },
+        "new_pack_size": { "type": "number", "min": 0.01, "max": 1000000, "description": "How many stock units are in one pack, e.g. 100. Send with new_pack_unit." },
+        "confirm_new": { "type": "boolean", "description": "true only when kanban answered with similar items and the person says this is a different item; leave out otherwise." },
         "received_on": { "type": "string", "max": 10, "description": "YYYY-MM-DD: the day it arrived, when not today." },
         "note": { "type": "string", "max": 240, "description": "Optional note." }
       },
@@ -179,6 +184,11 @@
         "owner": "{owner}",
         "received_on": "{received_on}",
         "note": "{note}",
+        "new_category": "{new_category}",
+        "new_vendor": "{new_vendor}",
+        "new_pack_unit": "{new_pack_unit}",
+        "new_pack_size": "{new_pack_size}",
+        "confirm_new": "{confirm_new}",
         "received_by": "{received_by}",
         "idempotency_key": "{idempotency_key}"
       },
@@ -193,12 +203,17 @@
     "stock_count": {
       "operator": { "escalate_refused": false },
       "kind": "write",
-      "description": "Record a shelf count of one item. Kanban sets on hand to the count; cuts recorded after the count day are kept. A count replaces the number, so use it for a count, never for a delivery.",
+      "description": "Record a shelf count of one item. Kanban sets on hand to the count; cuts recorded after the count day are kept. A count replaces the number, so use it for a count, never for a delivery. If the item matches several, the reply lists the candidates; ask which one and send it again. An item kanban has never seen is added and booked in the same step when new_category is sent; if the reply lists similar items, book to one of them, or send again with confirm_new true when the person says it is a different item.",
       "params": {
         "item": { "type": "string", "required": true, "max": 200, "description": "The item as the person or the label names it, e.g. \"brown Carr\"." },
         "counted": { "type": "number", "required": true, "min": 0, "max": 999999, "description": "How much is on the shelf." },
-        "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones"], "description": "Unit of the count." },
+        "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "Unit of the count." },
         "owner": { "type": "string", "max": 40, "description": "The customer's code when the goods are the customer's own, e.g. \"VFC\" for Vermont Flannel; leave out for our own." },
+        "new_category": { "type": "string", "max": 60, "description": "Send this whenever you can tell what kind of thing it is (Fabric, Thread, Zippers, Trim, Rivets, Buttons, Labels, Packaging or Supplies; another word when none fits); an item kanban has never seen is then added and booked in this same step." },
+        "new_vendor": { "type": "string", "max": 200, "description": "Who it came from, as the paper says; used only when the item is new." },
+        "new_pack_unit": { "type": "enum", "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "When the item is new and comes in packs: the pack, e.g. bags for zippers in bags of 100. Send with new_pack_size." },
+        "new_pack_size": { "type": "number", "min": 0.01, "max": 1000000, "description": "How many stock units are in one pack, e.g. 100. Send with new_pack_unit." },
+        "confirm_new": { "type": "boolean", "description": "true only when kanban answered with similar items and the person says this is a different item; leave out otherwise." },
         "counted_on": { "type": "string", "max": 10, "description": "YYYY-MM-DD: the day of the count, when not today." },
         "note": { "type": "string", "max": 240, "description": "Optional note." }
       },
@@ -213,6 +228,11 @@
         "owner": "{owner}",
         "counted_on": "{counted_on}",
         "note": "{note}",
+        "new_category": "{new_category}",
+        "new_vendor": "{new_vendor}",
+        "new_pack_unit": "{new_pack_unit}",
+        "new_pack_size": "{new_pack_size}",
+        "confirm_new": "{confirm_new}",
         "counted_by": "{counted_by}",
         "idempotency_key": "{idempotency_key}"
       },
@@ -223,6 +243,48 @@
       "initial_level": 2,
       "expires_hours": 24,
       "summary": "Count {item}: {counted} {unit}"
+    },
+    "item_create": {
+      "operator": { "escalate_refused": false },
+      "kind": "write",
+      "description": "Add an item kanban has never seen, without booking stock. Name it the way the floor says it: a zipper by type, length and tape colour (\"Zipper #4.5 5in Navy\"); thread by tex, type and colour (\"Thread Tex 80 Dual Duty Black\"); fabric by mill, style and colour. To add and book in one step use stock_receive or stock_count with new_category instead. If the reply lists similar items, use one of them, or send again with confirm_new true when the person says it is a different item.",
+      "params": {
+        "name": { "type": "string", "required": true, "max": 200, "description": "The item's name, e.g. \"Zipper #4.5 5in Navy\"." },
+        "category": { "type": "string", "required": true, "max": 60, "description": "Fabric, Thread, Zippers, Trim, Rivets, Buttons, Labels, Packaging or Supplies; another word when none fits." },
+        "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "How it is counted on the shelf." },
+        "owner": { "type": "string", "max": 40, "description": "The customer's code when the item is the customer's own, e.g. \"VFC\" for Vermont Flannel; leave out for our own." },
+        "vendor": { "type": "string", "max": 200, "description": "Who it came from, as the paper says." },
+        "pack_unit": { "type": "enum", "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "The pack it comes in, when it comes in packs, e.g. bags for zippers in bags of 100. Send with pack_size." },
+        "pack_size": { "type": "number", "min": 0.01, "max": 1000000, "description": "How many stock units are in one pack, e.g. 100. Send with pack_unit." },
+        "unit_cost": { "type": "number", "min": 0, "max": 999999, "description": "Price per stock unit in USD, when known." },
+        "description": { "type": "string", "max": 500, "description": "Optional detail about the item." },
+        "confirm_new": { "type": "boolean", "description": "true only when kanban answered with similar items and the person says this is a different item; leave out otherwise." }
+      },
+      "bind": { "requested_by": "user.name", "idempotency_key": "proposal.id" },
+      "hand": "kanban-purchaser",
+      "method": "POST",
+      "path": "/api/integration/items",
+      "body": {
+        "name": "{name}",
+        "category": "{category}",
+        "unit": "{unit}",
+        "owner": "{owner}",
+        "vendor": "{vendor}",
+        "pack_unit": "{pack_unit}",
+        "pack_size": "{pack_size}",
+        "unit_cost": "{unit_cost}",
+        "description": "{description}",
+        "confirm_new": "{confirm_new}",
+        "requested_by": "{requested_by}",
+        "idempotency_key": "{idempotency_key}"
+      },
+      "action_type": "item_create",
+      "reversible": false,
+      "cost_usd": 0,
+      "level_required": 1,
+      "initial_level": 2,
+      "expires_hours": 24,
+      "summary": "Add item {name}"
     },
     "vendor_po_waiting": {
       "operator": true,
@@ -289,7 +351,7 @@
       "params": {
         "material": { "type": "string", "required": true, "max": 120, "description": "Material as the person names it, e.g. \"14oz indigo\"." },
         "quantity": { "type": "number", "required": true, "min": 0.01, "max": 99999, "description": "How much to order." },
-        "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones"], "description": "Unit of the quantity." },
+        "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "Unit of the quantity." },
         "reason": { "type": "string", "required": true, "max": 200, "description": "Why, e.g. \"down to 1 roll\"." },
         "urgent": { "type": "boolean", "required": false, "description": "true when the person says ASAP, right away, or in-store pickup; purchasing buys it at once after Robert's prompt. Leave out otherwise." },
         "fulfilment": { "type": "enum", "required": false, "enum": ["ship", "pickup"], "description": "pickup when the person asks for in-store pickup, else ship or leave out." }

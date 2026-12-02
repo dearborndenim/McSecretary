@@ -70,7 +70,7 @@ describe('staff-action catalogue validator (spec §5)', () => {
       'ap_aging', 'ap_bill_hold', 'ap_bill_release', 'ap_bills_due', 'ap_exceptions', 'ap_match_accept',
       'ap_pay_run_approve', 'ap_pay_run_waiting', 'ap_vendor_status',
       'cs_assign_me', 'cs_close', 'cs_my_queue', 'cs_note', 'cs_reply', 'cs_search', 'cs_ticket',
-      'customer_order_lookup', 'inventory_lookup', 'inventory_transfer', 'material_request', 'ops_note',
+      'customer_order_lookup', 'inventory_lookup', 'inventory_transfer', 'item_create', 'material_request', 'ops_note',
       'pickup_approve', 'pickup_collected', 'pickup_hold', 'pickup_mark_ready', 'pickup_release', 'pickup_reschedule', 'pickup_status',
       'pos_status', 'production_lookup', 'stock_count', 'stock_receive', 'store_inventory_set', 'vendor_create', 'vendor_po_approve', 'vendor_po_draft', 'vendor_po_lookup', 'vendor_po_receive',
       'vendor_po_waiting',
@@ -389,6 +389,52 @@ describe('stock intake from a photo (spec 2026-12-01 receiving by photo)', () =>
   });
 });
 
+describe('adding items by name (spec 2026-12-02 add items by name, Part M)', () => {
+  const olivier = (): User => kristina({ id: 'olivier', name: 'Olivier', grants_json: '["receiving"]', location_id: null });
+
+  it('item_create validates and renders its body with the bound values; absent optional fields are not sent', () => {
+    const action = cat.actions.item_create!;
+    expect([action.hand, action.method, action.path, action.reversible, action.cost_usd, action.level_required, action.initial_level, action.expires_hours])
+      .toEqual(['kanban-purchaser', 'POST', '/api/integration/items', false, 0, 1, 2, 24]);
+    expect(action.operator?.escalate_refused).toBe(false);
+    expect(cat.groups.receiving).toContain('item_create');
+    expect(cat.groups.office).toContain('item_create');
+    const v = validateParams(action, { name: 'Zipper #5 8in Navy', category: 'Zippers', unit: 'units', pack_unit: 'bags', pack_size: '100', vendor: 'YKK', confirm_new: true });
+    const r = buildWriteProposal(action, (v as any).values, olivier(), brand, 'new zipper, bags of 100', NOW) as any;
+    expect(r.built.input.action_payload).toEqual({
+      hand: 'kanban-purchaser', method: 'POST', path: '/api/integration/items',
+      body: { name: 'Zipper #5 8in Navy', category: 'Zippers', unit: 'units', vendor: 'YKK', pack_unit: 'bags', pack_size: 100, confirm_new: true, requested_by: 'Olivier', idempotency_key: '{{proposal.id}}' },
+    });
+    expect(r.built.summary).toBe('Add item Zipper #5 8in Navy');
+    expect(validateParams(action, { name: 'x', unit: 'units' })).toEqual({ ok: false, error: 'category is required' });
+    expect(validateParams(action, { name: 'x', category: 'Zippers', unit: 'pieces' })).toMatchObject({ ok: false });
+    expect(validateParams(action, { name: 'x', category: 'Zippers', unit: 'units', confirm_new: 'yes' })).toMatchObject({ ok: false });
+  });
+
+  it('stock_receive and stock_count pass the new-item fields and accept bags', () => {
+    const extra = { new_category: 'Zippers', new_vendor: 'YKK', new_pack_unit: 'bags', new_pack_size: 100, confirm_new: false };
+    const rv = validateParams(cat.actions.stock_receive!, { item: 'Zipper #5 8in Navy', quantity: 5, unit: 'bags', ...extra });
+    const r = buildWriteProposal(cat.actions.stock_receive!, (rv as any).values, olivier(), brand, '5 bags of #5 8in navy', NOW) as any;
+    expect(r.built.input.action_payload.body).toEqual({
+      item: 'Zipper #5 8in Navy', quantity: 5, unit: 'bags', ...extra, received_by: 'Olivier', idempotency_key: '{{proposal.id}}',
+    });
+    const cv = validateParams(cat.actions.stock_count!, { item: 'Zipper #5 8in Navy', counted: 3, unit: 'bags', ...extra });
+    const c = buildWriteProposal(cat.actions.stock_count!, (cv as any).values, olivier(), brand, '3 bags on the shelf', NOW) as any;
+    expect(c.built.input.action_payload.body).toEqual({
+      item: 'Zipper #5 8in Navy', counted: 3, unit: 'bags', ...extra, counted_by: 'Olivier', idempotency_key: '{{proposal.id}}',
+    });
+    expect(validateParams(cat.actions.material_request!, { material: 'zippers', quantity: 2, unit: 'bags', reason: 'low' })).toMatchObject({ ok: true });
+  });
+
+  it("reads kanban's 409 similar as a sentence the bot can relay", () => {
+    expect(refusalDetail({ error: 'similar', candidates: [
+      { sku: 'VFC-UPSTATE-FLANNEL', name: 'VFC Upstate Flannel', unit: 'yd', owner: 'VFC' },
+      { sku: 'VFC-UPSTATE-HEAVY', name: 'VFC Upstate Heavy', unit: 'yd', owner: 'VFC' },
+    ] })).toBe('Kanban already has something close: VFC-UPSTATE-FLANNEL VFC Upstate Flannel (VFC), VFC-UPSTATE-HEAVY VFC Upstate Heavy (VFC). '
+      + 'Book to one of these, or send again with confirm_new true if it is a different item.');
+  });
+});
+
 describe("cs-desk's 409s read for a person", () => {
   it('names the surviving ticket, the missing address, and a same-key request still in flight (which may have sent)', () => {
     expect(refusalDetail({ error: 'merged', into: 1050 })).toBe('ticket was merged into #1050; use ticket 1050 instead');
@@ -643,7 +689,7 @@ describe('OPERATOR direct-action limits (spec 2026-10-27, Robert\'s numbers)', (
     const operator = Object.values(cat.actions).filter((a) => a.operator).map((a) => a.id).sort();
     // material_request and vendor_po_draft (purchasing lanes 2026-10-31): a draft spends nothing on this path; kanban's lanes hold the money.
     // vendor_create (OP-20261102-004): Chief adds a vendor on Robert's request; it spends nothing.
-    expect(operator).toEqual(['customer_order_lookup', 'inventory_lookup', 'inventory_transfer', 'material_request', 'pickup_status', 'pos_status',
+    expect(operator).toEqual(['customer_order_lookup', 'inventory_lookup', 'inventory_transfer', 'item_create', 'material_request', 'pickup_status', 'pos_status',
       'production_lookup', 'stock_count', 'stock_receive', 'store_inventory_set', 'vendor_create', 'vendor_po_draft', 'vendor_po_lookup', 'vendor_po_receive', 'vendor_po_waiting']);
   });
 
