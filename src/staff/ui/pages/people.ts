@@ -13,6 +13,8 @@ import { loadBrandConfig, type BrandConfig } from '../../../spine/brand-config.j
 import { resolveLocationArg } from '../../admin-commands.js';
 import { unknownGroups } from '../../groups.js';
 import type { StaffCatalogue } from '../../catalogue.js';
+import { listOsConnectorSignIns, revokeOsConnectorSignIns } from '../../../os/oauth-routes.js';
+import { oauthConfigFromEnv } from '../../../os/oauth.js';
 import { LEVEL_LEGEND, chicago, csrfField, flag, html, trustControl, type Safe } from '../render.js';
 import type { PageCtx, PostResult } from '../router.js';
 
@@ -120,6 +122,7 @@ export function renderPeople(ctx: PageCtx): Safe {
 
   return html`<h1>People</h1>
 <p class="small mute">Levels: ${LEVEL_LEGEND}</p>
+${connectorBox(ctx)}
 ${members.length === 0 ? html`<p class="mute">No staff yet.</p>` : members.map((u) => personBlock(ctx, data, u, brandOf(ctx, brands, u.brand_id), stats.get(u.id)))}
 <section class="person"><h2>Add person</h2>
 <form class="row" method="post" action="/staff/people/add">${csrfField(ctx.csrf)}
@@ -127,6 +130,36 @@ ${members.length === 0 ? html`<p class="mute">No staff yet.</p>` : members.map((
 <input name="email" type="email" placeholder="Email" required>
 <input name="brand" value="dearborn-denim" size="14"><button>Add and make invite code</button></form></section>
 <p class="small mute">Admins (not editable here): ${admins.map((a) => a.name).join(', ') || 'none'}.</p>`;
+}
+
+/** The Company OS connector: live Claude sign-ins and "Sign Claude out". */
+function connectorBox(ctx: PageCtx): Safe {
+  const configured = oauthConfigFromEnv(ctx.env) !== null;
+  const signIns = listOsConnectorSignIns(ctx.db, ctx.env, ctx.nowIso);
+  const rows = signIns.map((s) => html`<tr><td data-k="signed in">${chicago(s.signed_in_at)}</td>
+<td data-k="last used">${s.last_used_at ? chicago(s.last_used_at) : 'never'}</td><td data-k="ip">${s.ip}</td><td data-k="ends">${chicago(s.ends_at)}</td></tr>`);
+  return html`<section class="person"><h2>Claude connector</h2>
+${configured
+    ? html`<p class="small mute">Company OS: Claude reads Robert's to-do list and queues marks and facts for the Mac mini.</p>`
+    : html`<p class="small mute">The Claude connector is not set up: OS_CONNECTOR_CLIENT_ID, OS_CONNECTOR_CLIENT_SECRET and OS_CONNECTOR_BASE_URL (or PUBLIC_BASE_URL) are not all set, so nothing can sign in.</p>`}
+${rows.length > 0
+    ? html`<table class="stack"><thead><tr><th>Signed in</th><th>Last used</th><th>IP</th><th>Ends</th></tr></thead><tbody>${rows}</tbody></table>`
+    : html`<p class="mute small">No live sign-ins.</p>`}
+${configured || rows.length > 0
+    ? html`<form class="row" method="post" action="/staff/connector/revoke">${csrfField(ctx.csrf)}<button>Sign Claude out</button></form>`
+    : ''}
+</section>`;
+}
+
+/** POST /staff/connector/revoke: revoke every connector sign-in, with one admin_audit row. */
+export function postConnectorRevoke(ctx: PageCtx): PostResult {
+  const live = ctx.db.transaction(() => {
+    const n = listOsConnectorSignIns(ctx.db, ctx.env, ctx.nowIso).length;
+    const r = revokeOsConnectorSignIns(ctx.db, ctx.nowIso);
+    ctx.audit('os_connector_revoke', null, { live_sign_ins: n, families: r.families });
+    return n;
+  })();
+  return { notice: { text: `Claude is signed out of Company OS (${live} live sign-in${live === 1 ? '' : 's'} ended). Connect again from claude.ai to sign back in.` }, back: 'people' };
 }
 
 // ── writes ───────────────────────────────────────────────────

@@ -275,43 +275,48 @@ export function createOsOAuth(deps: OsOAuthDeps) {
     }
   }
 
+  /**
+   * The token endpoint. Claude's servers call it from a shared address range
+   * that anyone can also call from (by adding this URL to their own Claude
+   * account), so the per-IP limit must never lock Robert out: the client id
+   * and secret are checked first (constant time), a request that presents
+   * them is never refused for the IP's count, and only a failed client
+   * authentication is counted.
+   */
   async function token(cfg: OAuthConfig, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const now = nowMs();
     const ip = clientIp(req);
-    if (tokenFailures.blocked(ip, now)) {
-      req.resume();
-      sendJson(res, 429, { error: 'invalid_request', error_description: 'Too many failed requests; try again later.' }, { 'Retry-After': '900' });
-      return;
-    }
-    const fail = (status: number, error: string, headers: Record<string, string> = {}) => {
-      tokenFailures.fail(ip, now);
-      sendJson(res, status, { error }, headers);
-    };
-    if (contentType(req) !== 'application/x-www-form-urlencoded') { req.resume(); fail(400, 'invalid_request'); return; }
+    const send = (status: number, error: string, headers: Record<string, string> = {}) => sendJson(res, status, { error }, headers);
+    if (contentType(req) !== 'application/x-www-form-urlencoded') { req.resume(); send(400, 'invalid_request'); return; }
     let raw: Buffer;
     try {
       raw = await readBodyBytes(req, OAUTH_MAX_BODY_BYTES);
     } catch (err) {
       if (!(err instanceof BodyTooLarge)) throw err;
-      tokenFailures.fail(ip, now);
       tooLarge(res, req, true);
       return;
     }
     const p = new URLSearchParams(raw.toString('utf8'));
-    if (hasDuplicate(p)) { fail(400, 'invalid_request'); return; }
+    if (hasDuplicate(p)) { send(400, 'invalid_request'); return; }
     const authz = req.headers.authorization;
     const client = authenticateClient(cfg, typeof authz === 'string' ? authz : undefined, p);
     if (!client.ok) {
-      if (client.error === 'invalid_request') fail(400, 'invalid_request');
-      else fail(401, 'invalid_client', client.basic ? { 'WWW-Authenticate': 'Basic realm="company-os"' } : {});
+      // Consulted only now, for a request that failed client authentication.
+      if (tokenFailures.blocked(ip, now)) {
+        sendJson(res, 429, { error: 'invalid_request', error_description: 'Too many failed client authentications; try again later.' }, { 'Retry-After': '900' });
+        return;
+      }
+      tokenFailures.fail(ip, now);
+      if (client.error === 'invalid_request') send(400, 'invalid_request');
+      else send(401, 'invalid_client', client.basic ? { 'WWW-Authenticate': 'Basic realm="company-os"' } : {});
       return;
     }
     const grant = p.get('grant_type');
     const result = grant === 'authorization_code' ? exchangeCode(deps.db, cfg, p, ip, now, random)
       : grant === 'refresh_token' ? refreshGrant(deps.db, cfg, p, ip, now, random)
         : null;
-    if (!result) { fail(400, grant ? 'unsupported_grant_type' : 'invalid_request'); return; }
-    if (!result.ok) { fail(400, result.error); return; }
+    if (!result) { send(400, grant ? 'unsupported_grant_type' : 'invalid_request'); return; }
+    if (!result.ok) { send(400, result.error); return; }
     sendJson(res, 200, result.body);
   }
 

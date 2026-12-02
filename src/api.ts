@@ -6,6 +6,7 @@
 import http from 'node:http';
 import type Database from 'better-sqlite3';
 import type { BriefingPreviewCache } from './briefing/preview-cache.js';
+import { isOsConnectorPath } from './os/connector-http.js';
 
 let _db: Database.Database | null = null;
 let _apiSecret: string = '';
@@ -16,6 +17,16 @@ let _spineHttp: SpineHttp | null = null;
 let _lionsHttp: SpineHttp | null = null;
 let _rfqFilesHttp: SpineHttp | null = null;
 let _staffUiHttp: SpineHttp | null = null;
+let _osConnectorHttp: SpineHttp | null = null;
+
+/**
+ * Wired from src/index.ts. Owns every `/os/` and `/.well-known/oauth-` path —
+ * the Company OS connector (src/os/connector-http.ts). Checked before every
+ * other router, and such a path never falls through to one: unwired, it is 503.
+ */
+export function setOsConnectorHttpHandler(handler: SpineHttp): void {
+  _osConnectorHttp = handler;
+}
 
 /** Wired from src/index.ts. Handles /staff and /staff/* — the staff admin UI (src/staff/ui/router.ts). */
 export function setStaffUiHttpHandler(handler: SpineHttp): void {
@@ -189,6 +200,14 @@ export function getRecentSmsMessages(db: Database.Database, hours: number = 24, 
 
 export function startApiServer(port: number = 3000): http.Server {
   const server = http.createServer(async (req, res) => {
+    if (isOsConnectorPath(req.url)) {
+      if (_osConnectorHttp && await _osConnectorHttp(req, res)) return;
+      req.resume();
+      res.writeHead(503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: 'temporarily_unavailable' }));
+      return;
+    }
+
     if (_staffUiHttp && (req.url ?? '').startsWith('/staff')) {
       if (await _staffUiHttp(req, res)) return;
     }

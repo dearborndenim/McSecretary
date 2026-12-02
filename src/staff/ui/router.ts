@@ -6,6 +6,7 @@
  *   GET  /staff/login, POST /staff/login, POST /staff/logout
  *   GET  /staff (people), /staff/activity, /staff/activity.csv, /staff/agents, /staff/catalogue
  *   POST /staff/people/{grants,location,language,invite,add}, POST /staff/trust
+ *   POST /staff/connector/revoke ("Sign Claude out" of the Company OS connector)
  *
  * Unset STAFF_UI_PASSWORD or SPINE_ADMIN_TOKEN → 503 on every path. Every POST
  * but the login carries the session's CSRF token; every write is audited.
@@ -25,7 +26,7 @@ import {
   verifySession, type LoginLimiter, type Notice, type UiSecrets,
 } from './auth.js';
 import { html, layout, type NavKey, type Safe } from './render.js';
-import { postPeople, renderPeople } from './pages/people.js';
+import { postConnectorRevoke, postPeople, renderPeople } from './pages/people.js';
 import { activityCsv, renderActivity } from './pages/activity.js';
 import { renderAgents } from './pages/agents.js';
 import { renderCatalogue } from './pages/catalogue.js';
@@ -42,6 +43,8 @@ export interface StaffUiDeps {
 /** What a page renderer or write handler sees. */
 export interface PageCtx {
   db: Database.Database;
+  /** For the Claude connector box (whether its settings are set). */
+  env: Record<string, string | undefined>;
   csrf: string;
   brandsDir: string;
   nowIso: string;
@@ -188,7 +191,7 @@ export function createStaffRouter(deps: StaffUiDeps) {
       }
       const csrf = csrfToken(secrets, nonce);
       const ctx: PageCtx = {
-        db: deps.db, csrf, brandsDir: deps.brandsDir, nowIso: new Date(nowMs).toISOString(), catalogue: deps.catalogue(),
+        db: deps.db, env: deps.env, csrf, brandsDir: deps.brandsDir, nowIso: new Date(nowMs).toISOString(), catalogue: deps.catalogue(),
         audit: (action, target, detail) => recordAdminAudit(deps.db, { action, target, detail }, new Date(nowMs).toISOString()),
       };
 
@@ -225,6 +228,7 @@ export function createStaffRouter(deps: StaffUiDeps) {
       }
       let result: PostResult | null = null;
       if (path === '/staff/trust') result = postTrust(ctx, form);
+      else if (path === '/staff/connector/revoke') result = postConnectorRevoke(ctx);
       else if (path.startsWith('/staff/people/')) result = postPeople(ctx, path.slice('/staff/people/'.length), form);
       if (!result) { send(res, 404, layout({ title: 'Not found', nav: null, csrf, body: html`<h1>Not found</h1>` })); return true; }
       const back = result.back === 'agents' ? '/staff/agents' : '/staff';

@@ -49,7 +49,11 @@ import {
   setLionsHttpHandler,
   setRfqFilesHttpHandler,
   setStaffUiHttpHandler,
+  setOsConnectorHttpHandler,
 } from './api.js';
+import { createLoginLimiter } from './staff/ui/auth.js';
+import { createOsOAuth } from './os/oauth-routes.js';
+import { createOsConnectorHttp } from './os/connector-http.js';
 import { createLionsRouter } from './lions/routes.js';
 import { runLionsCheck, formatScheduleForTelegram } from './lions/check.js';
 import { getActiveAlerts, getLatestSnapshot } from './lions/store.js';
@@ -1921,15 +1925,25 @@ async function main() {
     limiter: createWriteLimiter(),
   });
 
-  // Staff admin UI at /staff (503 until STAFF_UI_PASSWORD is set).
+  // Staff admin UI at /staff (503 until STAFF_UI_PASSWORD is set). Its login limiter is shared
+  // with the Company OS connector's sign-in: one budget of password tries per IP.
+  const staffLoginLimiter = createLoginLimiter();
   setStaffUiHttpHandler(createStaffRouter({
     db,
     env: process.env,
     brandsDir: config.spine.brandsDir,
     now: () => new Date().toISOString(),
     catalogue: getCatalogue,
+    limiter: staffLoginLimiter,
   }));
   if (!process.env.STAFF_UI_PASSWORD) console.warn('staff-ui: STAFF_UI_PASSWORD is not set; /staff answers 503');
+
+  // Company OS connector at /os/ and /.well-known/oauth-* (503 until its settings are set).
+  {
+    const now = () => new Date().toISOString();
+    const oauth = createOsOAuth({ db, env: process.env, now, limiter: staffLoginLimiter });
+    setOsConnectorHttpHandler(createOsConnectorHttp({ db, env: process.env, now, oauth }));
+  }
 
   const rfqBrandId = process.env.RFQ_BRAND_ID || 'dearborn-denim';
 

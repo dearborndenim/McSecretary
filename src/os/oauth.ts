@@ -32,7 +32,7 @@ export const PRUNE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 /** Failed passwords across all IPs; at the cap every sign-in is refused until the oldest of them is an hour old. */
 export const GLOBAL_FAIL_MAX = 20;
 export const GLOBAL_FAIL_WINDOW_MS = 60 * 60 * 1000;
-/** Token endpoint: failed requests per IP. */
+/** Token endpoint: failed client authentications per IP (a request with the right client secret is never refused for them). */
 export const TOKEN_FAIL_MAX = 10;
 export const TOKEN_FAIL_WINDOW_MS = 15 * 60 * 1000;
 export const AUDIT_ACTOR = 'os-connector';
@@ -165,6 +165,7 @@ export interface AuthorizeRequest {
   codeChallenge: string;
   /** null when not sent; echoed back on the redirect. */
   state: string | null;
+  /** As sent (never checked: scopes the server does not know are ignored and `os` is granted). */
   scope: string | null;
   resource: string | null;
 }
@@ -174,7 +175,7 @@ export type AuthorizeCheck =
   /** A plain 400 page, never a redirect: the client or redirect is not ours (or state is unusable). */
   | { ok: false; kind: 'page' }
   /** Redirect to the fixed callback with this error. */
-  | { ok: false; kind: 'redirect'; error: 'invalid_request' | 'unsupported_response_type' | 'invalid_scope'; state: string | null };
+  | { ok: false; kind: 'redirect'; error: 'invalid_request' | 'unsupported_response_type'; state: string | null };
 
 const DUP = Symbol('duplicate');
 
@@ -185,15 +186,12 @@ function single(p: URLSearchParams, key: string): string | null | typeof DUP {
   return all[0]!;
 }
 
-/** Scope may be absent, or name only `os` (and `offline_access`, which the MCP spec lets a client add). */
-function scopeAcceptable(scope: string): boolean {
-  return scope.split(' ').filter(Boolean).every((s) => s === OS_SCOPE || s === 'offline_access');
-}
-
 /**
  * Validate an authorization request (the query of GET /os/oauth/authorize, or
  * the hidden fields of its POST). Client and redirect first: a wrong one is a
- * 400 page, never a redirect. Then PKCE S256, response type, resource, scope.
+ * 400 page, never a redirect. Then PKCE S256, response type, resource.
+ * Scope is never a reason to refuse: nobody knows what claude.ai sends, so a
+ * scope the server does not know is ignored and the grant is always `os`.
  */
 export function validateAuthorizeRequest(cfg: OAuthConfig, p: URLSearchParams): AuthorizeCheck {
   const clientId = single(p, 'client_id');
@@ -203,7 +201,7 @@ export function validateAuthorizeRequest(cfg: OAuthConfig, p: URLSearchParams): 
   const stateRaw = single(p, 'state');
   if (stateRaw === DUP || (stateRaw !== null && stateRaw.length > STATE_MAX)) return { ok: false, kind: 'page' };
   const state = stateRaw === '' ? null : stateRaw;
-  const fail = (error: 'invalid_request' | 'unsupported_response_type' | 'invalid_scope'): AuthorizeCheck =>
+  const fail = (error: 'invalid_request' | 'unsupported_response_type'): AuthorizeCheck =>
     ({ ok: false, kind: 'redirect', error, state });
 
   const responseType = single(p, 'response_type');
@@ -216,7 +214,6 @@ export function validateAuthorizeRequest(cfg: OAuthConfig, p: URLSearchParams): 
   if (resource === DUP || (resource !== null && resource !== cfg.mcpUrl)) return fail('invalid_request');
   const scope = single(p, 'scope');
   if (scope === DUP) return fail('invalid_request');
-  if (scope !== null && !scopeAcceptable(scope)) return fail('invalid_scope');
   return { ok: true, request: { clientId, redirectUri, codeChallenge: challenge, state, scope, resource } };
 }
 
@@ -383,7 +380,7 @@ export interface TokenBody {
   scope: string;
 }
 
-export type TokenError = 'invalid_request' | 'invalid_grant' | 'invalid_scope' | 'unsupported_grant_type';
+export type TokenError = 'invalid_request' | 'invalid_grant' | 'unsupported_grant_type';
 export type GrantResult = { ok: true; body: TokenBody } | { ok: false; error: TokenError };
 
 function issuePair(db: Database.Database, cfg: OAuthConfig, from: TokenRow, ip: string, nowMs: number, random: RandomBytes): TokenBody {
@@ -450,7 +447,8 @@ export function exchangeCode(db: Database.Database, cfg: OAuthConfig, p: URLSear
 /**
  * grant_type=refresh_token: rotate. The old refresh token is marked used and a
  * new pair issued in one transaction; a used one presented again revokes its
- * whole family (a copy is loose).
+ * whole family (a copy is loose). A `scope` sent with it is ignored, like at
+ * authorize: the grant is always `os`.
  */
 export function refreshGrant(db: Database.Database, cfg: OAuthConfig, p: URLSearchParams, ip: string, nowMs: number, random: RandomBytes): GrantResult {
   const token = single(p, 'refresh_token');
@@ -474,7 +472,6 @@ export function refreshGrant(db: Database.Database, cfg: OAuthConfig, p: URLSear
     if (ms(row.expires_at) <= nowMs || !familyCurrent(cfg, row, nowMs) || (resource !== null && resource !== cfg.mcpUrl)) {
       return { ok: false, error: 'invalid_grant' };
     }
-    if (scope !== null && !scopeAcceptable(scope)) return { ok: false, error: 'invalid_scope' };
     return { ok: true, body: issuePair(db, cfg, row, ip, nowMs, random) };
   })();
 }

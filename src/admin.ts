@@ -12,6 +12,7 @@
  *   set-grants      --email <email> --groups <group,group>
  *   set-location    --email <email> --location <gid|store|factory|none>
  *   set-language    --email <email> --language <bcp47|none>
+ *   os-connector-revoke   sign Claude out of the Company OS connector (every sign-in)
  */
 
 import type Database from 'better-sqlite3';
@@ -29,6 +30,8 @@ import type { TrustLevel } from './spine/types.js';
 import { grantGroups, setLocationByEmail, setLanguageByEmail } from './staff/admin-commands.js';
 // Not config.ts: the CLI must run without the Azure/Telegram env vars config.ts requires.
 import { brandsDirFromEnv } from './spine/brand-config.js';
+import { listOsConnectorSignIns, revokeOsConnectorSignIns } from './os/oauth-routes.js';
+import { recordAdminAudit } from './db/staff-ui-queries.js';
 
 const DEFAULT_BRAND_ID = 'dearborn-denim';
 
@@ -135,8 +138,20 @@ export async function executeAdminCommand(db: Database.Database, cmd: AdminComma
       return setLanguageByEmail(db, cmd.args.email, cmd.args.language).message;
     }
 
+    case 'os-connector-revoke': {
+      // The CLI twin of "Sign Claude out" on /staff: every connector sign-in ends; one admin_audit row.
+      const nowIso = new Date().toISOString();
+      const live = db.transaction(() => {
+        const n = listOsConnectorSignIns(db, process.env, nowIso).length;
+        const r = revokeOsConnectorSignIns(db, nowIso);
+        recordAdminAudit(db, { actor: 'admin-cli', action: 'os_connector_revoke', target: null, detail: { live_sign_ins: n, families: r.families } }, nowIso);
+        return n;
+      })();
+      return `Claude is signed out of Company OS (${live} live sign-in${live === 1 ? '' : 's'} ended).`;
+    }
+
     default:
-      return `Unknown command: ${cmd.action}. Available: add-user, add-email, set-preferences, list-users, generate-invite, promote, set-grants, set-location, set-language`;
+      return `Unknown command: ${cmd.action}. Available: add-user, add-email, set-preferences, list-users, generate-invite, promote, set-grants, set-location, set-language, os-connector-revoke`;
   }
 }
 

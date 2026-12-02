@@ -8,6 +8,8 @@ import { createLoginLimiter } from '../../src/staff/ui/auth.js';
 import {
   createOsOAuth, listOsConnectorSignIns, revokeOsConnectorSignIns, sendBearerRefusal,
 } from '../../src/os/oauth-routes.js';
+import { createOsConnectorHttp } from '../../src/os/connector-http.js';
+import { setOsConnectorHttpHandler, startApiServer } from '../../src/api.js';
 
 const HOST = 'https://mcs.example.test';
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
@@ -257,6 +259,47 @@ describe('Company OS connector sign-in', () => {
     });
   });
 
+  // ── mounted in src/api.ts: a mounting mistake is how this kind of code leaks ──
+  describe('POST /os/mcp through the mounted API server', () => {
+    let api: http.Server;
+    let apiBase: string;
+    beforeEach(async () => {
+      const oauth = createOsOAuth({ db, env, now: () => clock.now, limiter: createLoginLimiter() });
+      setOsConnectorHttpHandler(createOsConnectorHttp({ db, env, now: () => clock.now, oauth }));
+      api = startApiServer(0);
+      await new Promise<void>((r) => (api.listening ? r() : api.once('listening', () => r())));
+      apiBase = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+    });
+    afterEach(async () => { await new Promise((r) => api.close(r)); });
+
+    it('with no token answers 401 without reading the body', async () => {
+      const r = await new Promise<http.IncomingMessage>((resolve, reject) => {
+        const req = http.request(`${apiBase}/os/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '100000' } });
+        req.on('response', resolve);
+        req.on('error', reject);
+        req.write('{"jsonrpc":"2.0",'); // the rest never comes: only an answer that did not wait for the body arrives
+      });
+      expect(r.statusCode).toBe(401);
+      expect(r.headers['www-authenticate']).toBe(CHALLENGE_HEADER);
+      r.destroy();
+    });
+
+    it('a tools/call with a valid token reaches the tool, as that sign-in', async () => {
+      const t = await tokens();
+      const r = await fetch(`${apiBase}/os/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${t.access_token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'os_fact', arguments: { text: 'Mounted check' } } }),
+      });
+      expect(r.status).toBe(200);
+      const body = (await r.json()) as { id: number; result: { structuredContent: { queued: boolean } } };
+      expect(body.id).toBe(7);
+      expect(body.result.structuredContent.queued).toBe(true);
+      const family = (db.prepare("SELECT family_id FROM os_oauth_tokens WHERE kind = 'code'").get() as { family_id: string }).family_id;
+      expect(db.prepare('SELECT caller FROM os_command_callers').all()).toEqual([{ caller: family }]);
+    });
+  });
+
   // ── token ──
   describe('token', () => {
     it('a code works once; a second use revokes everything issued from it', async () => {
@@ -348,10 +391,38 @@ describe('Company OS connector sign-in', () => {
       await expectError(await refresh(t.refresh_token), 400, 'invalid_grant');
     });
 
-    it('ten failures from one IP in 15 minutes give 429', async () => {
-      for (let i = 0; i < 10; i++) await expectError(await refresh(crypto.randomBytes(32).toString('base64url')), 400, 'invalid_grant');
-      const r = await refresh(crypto.randomBytes(32).toString('base64url'));
-      expect(r.status).toBe(429);
+    it('ten failed client authentications from one IP give 429, but the right secret from that IP still gets tokens', async () => {
+      const code = await signIn();
+      for (let i = 0; i < 10; i++) {
+        await expectError(await tokenReq({ grant_type: 'refresh_token', refresh_token: 'x', client_id: CLIENT_ID, client_secret: `wrong-${i}` }), 401, 'invalid_client');
+      }
+      const blocked = await tokenReq({ grant_type: 'refresh_token', refresh_token: 'x', client_id: CLIENT_ID, client_secret: 'wrong-again' });
+      expect(blocked.status).toBe(429);
+      // Same IP (the shared range Claude's servers call from), right id and secret: never refused for the count.
+      const r = await exchange(code);
+      expect(r.status).toBe(200);
+      const t = (await r.json()) as { refresh_token: string };
+      expect((await refresh(t.refresh_token)).status).toBe(200);
+    });
+
+    it('a grant that fails with the right client secret is not counted against the IP', async () => {
+      for (let i = 0; i < 12; i++) await expectError(await refresh(crypto.randomBytes(32).toString('base64url')), 400, 'invalid_grant');
+      await expectError(await tokenReq({ grant_type: 'refresh_token', refresh_token: 'x', client_id: CLIENT_ID, client_secret: 'wrong' }), 401, 'invalid_client');
+    });
+
+    it('scopes the server does not know are ignored and os is granted', async () => {
+      const fields = await pageFields({ scope: 'os offline_access mcp:tools profile' });
+      const r = await postSignIn(fields, PASSWORD);
+      expect(r.status).toBe(302);
+      const loc = new URL(r.headers.get('location')!);
+      expect(loc.searchParams.get('error')).toBeNull();
+      const t = await exchange(loc.searchParams.get('code')!);
+      expect(t.status).toBe(200);
+      const body = (await t.json()) as { scope: string; refresh_token: string };
+      expect(body.scope).toBe('os');
+      const rr = await tokenReq({ grant_type: 'refresh_token', refresh_token: body.refresh_token, scope: 'something-else', ...clientPost });
+      expect(rr.status).toBe(200);
+      expect(((await rr.json()) as { scope: string }).scope).toBe('os');
     });
   });
 
