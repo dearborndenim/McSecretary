@@ -13,6 +13,7 @@ import {
   buildChiefDigest, CHIEF_APPROVALS_AGENT, CHIEF_DIGEST_SCHEDULE, CHIEF_DIGEST_TASK, createChiefDecisionHandler, DECIDED_BY,
   type DecisionDeps, type DigestDeps,
 } from '../../src/spine/chief-digest.js';
+import { storeOsSnapshot, type OsSnapshotBody } from '../../src/spine/os-store.js';
 
 const ROB = 'rob@dearborndenim.com';
 const MMI = 'robert@mcmillan-manufacturing.com';
@@ -150,6 +151,52 @@ describe('buildChiefDigest', () => {
     expect(empty.args.code_required).toBe(false);
     expect(robert).toHaveLength(1);
     expect(empty.args.since).toBe('2026-11-10T18:00:00.000Z');
+  });
+
+  describe('Company OS line (plan 2026-12-01 package 0.3)', () => {
+    const AT = '2026-11-10T18:00:00.000Z'; // 12:00 CT
+    const URL = 'https://claude.ai/artifact/72dv6nfRfp7rACnzjNnYeY';
+    const snapshot = (): OsSnapshotBody => ({
+      host: 'mac-mini', at: AT, boot_time: '2026-11-08T15:02:00.000Z', plan: {}, inflight: [], projects: [],
+      fleet: { drift: [
+        { label: 'production-planner', kind: 'parked_but_running', your_move: 'Say "park it"' },
+        { label: 'cfo-agent', kind: 'parked_but_running', your_move: 'Say "park it"' },
+        { label: 'grok-inbox', kind: 'schedule_differs_from_template', your_move: '' },
+      ] },
+      todo: [
+        ...Array.from({ length: 7 }, (_, i) => ({ id: `t${i}`, bucket: 'today', do: `Today ${i}` })),
+        ...Array.from({ length: 15 }, (_, i) => ({ id: `w${i}`, bucket: 'week', do: `Week ${i}` })),
+        ...Array.from({ length: 15 }, (_, i) => ({ id: `s${i}`, bucket: 'sitting', do: `Sitting ${i}` })),
+        { id: 'l1', bucket: 'later', do: 'Later' },
+      ],
+    });
+
+    it('no snapshot ever: message and args exactly as before', async () => {
+      const built = await buildChiefDigest(deps(fakeGraph(), AT));
+      expect(built.args.message).toBe('Chief digest cd-20261110T1800Z: 2 drafts waiting for Robert (approve, reject or edit by number); sweep: 0 filed, 0 left in the inbox for Robert.');
+      expect('os' in built.args).toBe(false);
+    });
+
+    it('a fresh snapshot appends exactly one line and small counts; notify unchanged', async () => {
+      const before = await buildChiefDigest(deps(fakeGraph(), AT));
+      storeOsSnapshot(db, snapshot(), 100, '2026-11-10T17:55:00.000Z');
+      const built = await buildChiefDigest(deps(fakeGraph(), '2026-11-10T18:00:01.000Z'));
+      const lines = (built.args.message as string).split('\n');
+      expect(lines).toEqual([
+        (before.args.message as string).replace(before.digest_id, built.digest_id),
+        `What you need to do: 7 today, 15 this week, 15 for one sitting. 2 machine problems need you. ${URL}`,
+      ]);
+      expect(built.args.os).toEqual({ today: 7, week: 15, sitting: 15, problems: 2, as_of: '2026-11-10T17:55:00.000Z', url: URL });
+      const ev = (id: number) => JSON.parse((db.prepare('SELECT payload FROM spine_events WHERE id = ?').get(id) as { payload: string }).payload);
+      expect(ev(built.event_id).notify).toBe(ev(before.event_id).notify);
+    });
+
+    it('a snapshot over 24 hours old: the one line says since when; the URL comes from OS_DASHBOARD_URL', async () => {
+      storeOsSnapshot(db, snapshot(), 100, '2026-11-09T15:02:00.000Z');
+      const built = await buildChiefDigest({ ...deps(fakeGraph(), AT), env: { ...ENV, OS_DASHBOARD_URL: 'https://example.test/dash' } });
+      expect((built.args.message as string).split('\n')[1]).toBe('No report from the Mac mini since Nov 9 09:02. https://example.test/dash');
+      expect((built.args.message as string).split('\n')).toHaveLength(2);
+    });
   });
 });
 

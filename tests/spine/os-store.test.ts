@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { initializeSchema } from '../../src/db/schema.js';
 import { initializeOsSchema } from '../../src/db/os-schema.js';
 import {
-  ackOsCommand, addOsCommand, buildOsDigestSection, getLatestOsSnapshot, listUnackedOsCommands, parseOsSnapshot, storeOsSnapshot,
+  ackOsCommand, addOsCommand, buildOsDigest, OS_DASHBOARD_URL_DEFAULT, osDashboardUrl, getLatestOsSnapshot, listUnackedOsCommands, parseOsSnapshot, storeOsSnapshot,
 } from '../../src/spine/os-store.js';
 
 const NOW = '2026-12-02T15:05:00.000Z'; // 09:05 CT
@@ -129,30 +129,35 @@ describe('initializeOsSchema', () => {
   });
 });
 
-describe('buildOsDigestSection', () => {
-  it('lists fleet moves, today rows and one counts line from a fixture snapshot', () => {
-    expect(buildOsDigestSection({ received_at: '2026-12-02T15:00:00.000Z', body: fixture() }, NOW)).toEqual([
-      'Fleet: production-planner: Say "park it"',
-      'Today: Sign Claude in again on the Mac mini (before Dec 3)',
-      'Today: Decide the USAFA cadet tee bid',
-      'Mac mini at 09:00: 1 fleet item needs Robert, 2 to do today, 1 this week, 4 on the list, 1 in flight, 1 project.',
-    ]);
-  });
-
-  it('is absent with no snapshot', () => {
-    expect(buildOsDigestSection(null, NOW)).toBeNull();
-  });
-
-  it('is one line saying since when once the snapshot is over 24 hours old', () => {
-    expect(buildOsDigestSection({ received_at: '2026-11-30T15:02:00.000Z', body: fixture() }, NOW))
-      .toEqual(['No report from the Mac mini since Nov 30 09:02; this section is out of date.']);
-  });
-
-  it('never runs past 12 lines', () => {
+describe('buildOsDigest (the digest line and args.os)', () => {
+  const URL = OS_DASHBOARD_URL_DEFAULT;
+  it('gives counts and one line from a fixture snapshot', () => {
     const f = fixture();
-    f.fleet.drift = Array.from({ length: 20 }, (_, i) => ({ label: `job-${i}`, kind: 'silent', since: null, detail: '', your_move: 'Look' }));
-    const lines = buildOsDigestSection({ received_at: NOW, body: f }, NOW)!;
-    expect(lines).toHaveLength(12);
-    expect(lines[11]).toMatch(/20 fleet items need Robert, .*; 11 more lines not shown\.$/);
+    f.todo.push({ id: 's1', bucket: 'sitting', rank: 1, do: 'Sign the Wintrust form', due_label: '' });
+    expect(buildOsDigest({ received_at: '2026-12-02T15:00:00.000Z', body: f }, NOW, URL)).toEqual({
+      os: { today: 2, week: 1, sitting: 1, problems: 1, as_of: '2026-12-02T15:00:00.000Z', url: URL },
+      line: `What you need to do: 2 today, 1 this week, 1 for one sitting. 1 machine problem needs you. ${URL}`,
+    });
+  });
+
+  it('leaves out the machine sentence when no drift entry has a move', () => {
+    const f = fixture();
+    f.fleet.drift = [{ label: 'grok-inbox', kind: 'silent', since: null, detail: '', your_move: ' ' }];
+    expect(buildOsDigest({ received_at: NOW, body: f }, NOW, URL)!.line)
+      .toBe(`What you need to do: 2 today, 1 this week, 0 for one sitting. ${URL}`);
+  });
+
+  it('is null with no snapshot', () => {
+    expect(buildOsDigest(null, NOW, URL)).toBeNull();
+  });
+
+  it('says since when once the snapshot is over 24 hours old', () => {
+    expect(buildOsDigest({ received_at: '2026-11-30T15:02:00.000Z', body: fixture() }, NOW, URL)!.line)
+      .toBe(`No report from the Mac mini since Nov 30 09:02. ${URL}`);
+  });
+
+  it('takes the URL from OS_DASHBOARD_URL, else the default', () => {
+    expect(osDashboardUrl({})).toBe('https://claude.ai/artifact/72dv6nfRfp7rACnzjNnYeY');
+    expect(osDashboardUrl({ OS_DASHBOARD_URL: 'https://example.test/d' })).toBe('https://example.test/d');
   });
 });

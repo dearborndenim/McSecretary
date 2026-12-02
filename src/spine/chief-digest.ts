@@ -39,7 +39,7 @@ import {
 import { TIMEZONE } from '../calendar/types.js';
 import { fromAddress, mailboxAddress } from './email-hand.js';
 import { cap, isPlainObject, safeJsonObject } from './json-object.js';
-import { buildOsDigestSection, getLatestOsSnapshot } from './os-store.js';
+import { buildOsDigest, getLatestOsSnapshot, osDashboardUrl } from './os-store.js';
 import type { ProposalRow, SpineEventInput } from './types.js';
 
 export const CHIEF_DIGEST_TASK = 'Chief Digest';
@@ -428,10 +428,14 @@ export async function buildChiefDigest(d: DigestDeps): Promise<BuiltDigest> {
     sweep,
     errors,
   };
-  // Company OS section (plan 2026-12-01 package 0.3): absent until the Mac mini has posted a snapshot.
-  // It never changes `notify` or anything else the digest does.
-  const os = buildOsDigestSection(getLatestOsSnapshot(d.db), nowIso);
-  if (os) args.os = os;
+  // Company OS (plan 2026-12-01 package 0.3): one line at the end of `message` pointing at the
+  // dashboard, plus small counts in args.os. Nothing at all until the Mac mini has posted a snapshot.
+  // It never changes `notify` or anything else the digest does; the list itself is not repeated here.
+  const os = buildOsDigest(getLatestOsSnapshot(d.db), nowIso, osDashboardUrl(d.env));
+  if (os) {
+    args.message = `${args.message as string}\n${os.line}`;
+    args.os = os.os;
+  }
   const notify = drafts.length > 0 || sweep.left_in_inbox.length > 0;
 
   const eventId = d.db.transaction(() => {

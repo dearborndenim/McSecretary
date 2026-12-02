@@ -183,40 +183,38 @@ export function ctLabel(iso: string, nowIso: string): string {
   return t.day === ctParts(nowIso).day ? t.time : `${t.day} ${t.time}`;
 }
 
-export const OS_DIGEST_MAX_LINES = 12;
 export const OS_DIGEST_STALE_MS = 24 * 3_600_000;
-const OS_LINE_MAX = 240;
+/** Robert's dashboard ("What do I need to do"); env OS_DASHBOARD_URL overrides it. */
+export const OS_DASHBOARD_URL_DEFAULT = 'https://claude.ai/artifact/72dv6nfRfp7rACnzjNnYeY';
+
+export function osDashboardUrl(env: Record<string, string | undefined>): string {
+  const v = env.OS_DASHBOARD_URL?.trim();
+  return v ? v : OS_DASHBOARD_URL_DEFAULT;
+}
+
+export interface OsDigest {
+  /** Structured counts for later use (`args.os`). */
+  os: { today: number; week: number; sitting: number; problems: number; as_of: string; url: string };
+  /** The ONE line appended to the digest's `message`. The list itself lives on the dashboard, never here. */
+  line: string;
+}
 
 /**
- * The OS section of the Chief digest, from the latest snapshot: fleet drift entries that carry a
- * `your_move`, then the `todo` rows in bucket `today` (`do` and `due_label`), then one counts
- * line; at most 12 lines. No snapshot → null (the digest has no section). A snapshot received
- * more than 24 hours ago → one line saying since when.
+ * The Chief digest's OS part, from the latest snapshot. No snapshot ever → null (the digest is
+ * unchanged). Received within 24 hours → "What you need to do: N today, N this week, N for one
+ * sitting. [N machine problem(s) need(s) you.] <url>". Older → "No report from the Mac mini since
+ * <Chicago time>. <url>". `problems` = fleet.drift entries with a non-empty `your_move`.
  */
-export function buildOsDigestSection(snap: Pick<OsSnapshotRow, 'received_at' | 'body'> | null, nowIso: string): string[] | null {
+export function buildOsDigest(snap: Pick<OsSnapshotRow, 'received_at' | 'body'> | null, nowIso: string, url: string): OsDigest | null {
   if (!snap) return null;
-  if (Date.parse(nowIso) - Date.parse(snap.received_at) > OS_DIGEST_STALE_MS) {
-    return [`No report from the Mac mini since ${ctLabel(snap.received_at, nowIso)}; this section is out of date.`];
-  }
-  const { fleet, todo, inflight, projects } = snap.body;
+  const { fleet, todo } = snap.body;
+  const bucket = (b: string) => todo.filter((r) => r.bucket === b).length;
   const drift = Array.isArray(fleet.drift) ? fleet.drift : [];
-  const moves: string[] = [];
-  for (const d of drift) {
-    if (!isPlainObject(d) || typeof d.your_move !== 'string' || d.your_move.trim() === '') continue;
-    const label = [d.label, d.kind].find((v) => typeof v === 'string' && v.trim() !== '') as string | undefined;
-    moves.push(cap(`Fleet: ${label ? `${label}: ` : ''}${d.your_move.trim()}`, OS_LINE_MAX));
+  const problems = drift.filter((d) => isPlainObject(d) && typeof d.your_move === 'string' && d.your_move.trim() !== '').length;
+  const os = { today: bucket('today'), week: bucket('week'), sitting: bucket('sitting'), problems, as_of: snap.received_at, url };
+  if (Date.parse(nowIso) - Date.parse(snap.received_at) > OS_DIGEST_STALE_MS) {
+    return { os, line: `No report from the Mac mini since ${ctLabel(snap.received_at, nowIso)}. ${url}` };
   }
-  const today = todo.filter((r) => r.bucket === 'today');
-  const week = todo.filter((r) => r.bucket === 'week').length;
-  const todayLines = today.map((r) => {
-    const due = typeof r.due_label === 'string' && r.due_label.trim() !== '' ? ` (${r.due_label.trim()})` : '';
-    return cap(`Today: ${String(r.do ?? '').trim()}${due}`, OS_LINE_MAX);
-  });
-  const body = [...moves, ...todayLines];
-  const shown = body.slice(0, OS_DIGEST_MAX_LINES - 1);
-  const hidden = body.length - shown.length;
-  const counts = `Mac mini at ${ctLabel(snap.received_at, nowIso)}: ${moves.length} fleet item${moves.length === 1 ? ' needs' : 's need'} Robert, `
-    + `${today.length} to do today, ${week} this week, ${todo.length} on the list, ${inflight.length} in flight, ${projects.length} project${projects.length === 1 ? '' : 's'}`
-    + `${hidden > 0 ? `; ${hidden} more line${hidden === 1 ? '' : 's'} not shown` : ''}.`;
-  return [...shown, counts];
+  const machine = problems === 0 ? '' : ` ${problems} machine problem${problems === 1 ? ' needs' : 's need'} you.`;
+  return { os, line: `What you need to do: ${os.today} today, ${os.week} this week, ${os.sitting} for one sitting.${machine} ${url}` };
 }
