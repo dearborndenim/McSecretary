@@ -37,13 +37,18 @@ set +x  # never trace this script: the --set line expands to every live agent ke
 #   KEYS_FILE=/tmp/x/agent-keys LOCAL_POLICY=scripts/policy-legal.sample-before.json LOCAL_KEYS=finance:x,kanban-purchaser:y \
 #     scripts/policy-os.sh [--set]
 set -euo pipefail
+setopt ERR_EXIT NO_UNSET PIPE_FAIL 2>/dev/null || true
 cd "$(dirname "$0")/.."
 KEYS_FILE=${KEYS_FILE:-$HOME/.foreman/agent-keys}
 OS_SET=0
 [[ ${1:-} == --set ]] && OS_SET=1
 OS_WORK=$(mktemp -d "${TMPDIR:-/tmp}/policy-os.XXXXXX")
 chmod 700 "$OS_WORK"
-trap 'rm -rf "$OS_WORK"' EXIT INT TERM HUP
+# A signal ends the script (exit 130) and the EXIT trap cleans up: a signal can never fall through to the set line.
+trap 'rm -rf "$OS_WORK"' EXIT
+trap 'exit 130' INT TERM HUP
+# Test only: OS_TEST_PAUSE_AT=read|set sleeps OS_TEST_PAUSE_SECONDS at that stage so a test can signal or tamper.
+# (Inline, not a function: zsh skips the top-level EXIT trap when `exit` runs inside a function.)
 
 if [[ -n ${LOCAL_POLICY:-} ]]; then
   RUN=(env "AGENT_POLICY=$(cat $LOCAL_POLICY)" "AGENT_KEYS=${LOCAL_KEYS:?LOCAL_KEYS is required with LOCAL_POLICY}" OS_LOCAL=1)
@@ -183,10 +188,67 @@ function baseUrl() {
 print -r -- "$RESULT"
 
 if [[ $OS_SET == 1 && $RESULT == *"changes: yes (written)"* ]]; then
+  if [[ ${OS_TEST_PAUSE_AT:-} == read ]]; then sleep ${OS_TEST_PAUSE_SECONDS:-3}; fi
+  # The values to set, read ONCE into variables; the set line below uses only these.
+  NEW_KEYS=""
+  NEW_POLICY=""
+  [[ -s $OS_WORK/keys.csv ]] && NEW_KEYS=$(<"$OS_WORK/keys.csv")
+  [[ -s $OS_WORK/policy.json ]] && NEW_POLICY=$(<"$OS_WORK/policy.json")
+  if [[ -z $NEW_KEYS || -z $NEW_POLICY ]]; then
+    echo "STOPPED, nothing set: a new value is empty or missing" >&2
+    exit 1
+  fi
+  # Check the exact values against the live ones (read again now) with McSecretary's own parsers: every live key
+  # and policy entry still there and unchanged, plus os-snapshot and runner, nothing else. Counts only are printed.
+  COUNTS=$(NEW_KEYS=$NEW_KEYS NEW_POLICY=$NEW_POLICY "${RUN[@]}" node --import tsx -e '
+(async () => {
+  const { parseAgentPolicy } = await import("./src/spine/agent-policy.ts");
+  const { parseAgentKeys } = await import("./src/spine/agent-keys.ts");
+  const ADDED = ["os-snapshot", "runner"];
+  const minLength = process.env.OS_LOCAL ? undefined : 16;
+  const keyMap = (csv, which) => {
+    let m;
+    try { m = parseAgentKeys(csv, { minLength }); } catch { throw new Error(which + " AGENT_KEYS does not parse"); }
+    return new Map([...m].map(([k, n]) => [n, k])); // name -> key
+  };
+  const policyObj = (raw, which) => {
+    if (!raw) return {};
+    let p;
+    try { p = JSON.parse(raw); } catch { throw new Error(which + " AGENT_POLICY is not valid JSON"); }
+    if (!p || typeof p !== "object" || Array.isArray(p)) throw new Error(which + " AGENT_POLICY is not an object");
+    return p;
+  };
+  const newKeysRaw = process.env.NEW_KEYS || "";
+  const newPolicyRaw = process.env.NEW_POLICY || "";
+  if (!newKeysRaw || !newPolicyRaw) throw new Error("a new value is empty");
+  const liveKeys = keyMap(process.env.AGENT_KEYS || "", "live");
+  const livePolicy = policyObj(process.env.AGENT_POLICY || "", "live");
+  const newKeys = keyMap(newKeysRaw, "new");
+  const newPolicy = policyObj(newPolicyRaw, "new");
+  try { parseAgentPolicy(newPolicyRaw, newKeys.keys()); } catch (e) { throw new Error("new AGENT_POLICY does not validate: " + e.message); }
+  for (const [name, key] of liveKeys) {
+    if (newKeys.get(name) !== key) throw new Error("live key " + name + " is missing or changed in the new AGENT_KEYS");
+  }
+  for (const name of Object.keys(livePolicy)) {
+    if (JSON.stringify(newPolicy[name]) !== JSON.stringify(livePolicy[name])) throw new Error("live policy entry " + name + " is missing or changed in the new AGENT_POLICY");
+  }
+  const wantKeys = new Set([...liveKeys.keys(), ...ADDED]);
+  const wantPolicy = new Set([...Object.keys(livePolicy), ...ADDED]);
+  if (newKeys.size !== wantKeys.size || ![...newKeys.keys()].every((n) => wantKeys.has(n))) throw new Error("new AGENT_KEYS is not the live keys plus os-snapshot and runner");
+  const np = Object.keys(newPolicy);
+  if (np.length !== wantPolicy.size || !np.every((n) => wantPolicy.has(n))) throw new Error("new AGENT_POLICY is not the live entries plus os-snapshot and runner");
+  console.log("counts: keys " + liveKeys.size + " -> " + newKeys.size + ", policy entries " + Object.keys(livePolicy).length + " -> " + np.length);
+})().catch((err) => { console.error("STOPPED, nothing set: " + err.message); process.exit(1); });')
+  if [[ $COUNTS != "counts: "* ]]; then
+    echo "STOPPED, nothing set: the check of the new values did not pass" >&2
+    exit 1
+  fi
+  print -r -- "${COUNTS#counts: }"
+  if [[ ${OS_TEST_PAUSE_AT:-} == set ]]; then sleep ${OS_TEST_PAUSE_SECONDS:-3}; fi
   if [[ -n ${LOCAL_POLICY:-} ]]; then
     echo "Local mode: the key file was written; nothing set on Railway."
   else
-    railway variables --set "AGENT_KEYS=$(cat $OS_WORK/keys.csv)" --set "AGENT_POLICY=$(cat $OS_WORK/policy.json)" >/dev/null
+    railway variables --set "AGENT_KEYS=$NEW_KEYS" --set "AGENT_POLICY=$NEW_POLICY" >/dev/null
     echo "AGENT_KEYS and AGENT_POLICY set on Railway in one change; McSecretary is redeploying. Check GET /spine/policy/self with each key (restricted: true)."
   fi
 elif [[ $OS_SET == 1 ]]; then
