@@ -137,7 +137,7 @@
             "line_id": { "type": "integer", "min": 1, "max": 2147483647, "description": "PO line id (a whole number) from vendor_po_lookup." },
             "sku": { "type": "string", "max": 64, "description": "Material SKU, when the line id is not known." },
             "quantity": { "type": "number", "required": true, "min": 0.01, "max": 99999, "description": "Quantity received on this line." },
-            "unit": { "type": "enum", "enum": ["rolls", "yards", "units", "boxes", "cones"], "description": "Unit of the quantity, when it differs from the PO line." }
+            "unit": { "type": "enum", "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "Unit of the quantity, when it differs from the PO line." }
           },
           "items_require_one_of": ["line_id", "sku"]
         },
@@ -383,7 +383,7 @@
           "items": {
             "item": { "type": "string", "required": true, "max": 200, "description": "The item as named: name, SKU or vendor part number." },
             "quantity": { "type": "number", "required": true, "min": 0.01, "max": 99999, "description": "How much to order." },
-            "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones"], "description": "Unit of the quantity." },
+            "unit": { "type": "enum", "required": true, "enum": ["rolls", "yards", "units", "boxes", "cones", "bags"], "description": "Unit of the quantity." },
             "unit_cost": { "type": "number", "required": false, "min": 0, "max": 1000000, "description": "Price per unit in USD when the person gave one; leave out otherwise." },
             "vendor_part_number": { "type": "string", "required": false, "max": 100, "description": "The vendor's part or style number when given, e.g. \"1121JW\"." },
             "product_url": { "type": "string", "required": false, "max": 500, "description": "Product page link when given (Amazon, Home Depot)." },

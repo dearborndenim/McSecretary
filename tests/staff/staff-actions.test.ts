@@ -424,6 +424,8 @@ describe('adding items by name (spec 2026-12-02 add items by name, Part M)', () 
       item: 'Zipper #5 8in Navy', counted: 3, unit: 'bags', ...extra, counted_by: 'Olivier', idempotency_key: '{{proposal.id}}',
     });
     expect(validateParams(cat.actions.material_request!, { material: 'zippers', quantity: 2, unit: 'bags', reason: 'low' })).toMatchObject({ ok: true });
+    expect(validateParams(cat.actions.vendor_po_receive!, { po_id: '7', lines: [{ line_id: 3, quantity: 40, unit: 'bags' }] })).toMatchObject({ ok: true });
+    expect(validateParams(cat.actions.vendor_po_draft!, { vendor: 'YKK', lines: [{ item: 'Zipper #5 8in Navy', quantity: 40, unit: 'bags' }] })).toMatchObject({ ok: true });
   });
 
   it("reads kanban's 409 similar as a sentence the bot can relay", () => {
