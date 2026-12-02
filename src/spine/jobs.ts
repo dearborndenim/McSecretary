@@ -5,6 +5,8 @@ import { trustSummarySince } from '../db/trust-queries.js';
 import { listReviewProposals, listReviewRuns, listReviewTrust } from '../db/review-queries.js';
 import { computeAgentReview, formatAgentReview } from './agent-review.js';
 import { expireAndNotify } from './decision-events.js';
+import { ctLabel } from './os-store.js';
+import { cap } from './json-object.js';
 import type { ProposalRow } from './types.js';
 
 const LIST_CAP = 10;
@@ -83,6 +85,106 @@ export function runMissedDeliveryCheck(db: Database.Database, nowIso: string): n
         notify: false, due: null, filed_by: 'mcsecretary', reply_type: null,
       },
     }, nowIso);
+  })();
+}
+
+/** No snapshot for this long after the latest one = the Mac mini is silent (Company OS § 4). */
+export const OS_SILENT_AFTER_MS = 15 * 60_000;
+export const OS_WATCH_SCHEDULE = '*/5 * * * *';
+
+export interface OsWatchInput {
+  /** The latest snapshot ever received (McSecretary's received_at), or null before the first. */
+  latest: { received_at: string; boot_time: string } | null;
+  /** The open "silent" notice: the latest snapshot as it was when the silence was reported. */
+  open: { last_received_at: string; boot_time: string } | null;
+  nowIso: string;
+}
+
+export type OsWatchDecision =
+  | { action: 'none' }
+  | { action: 'silent'; last_received_at: string }
+  | { action: 'back'; last_received_at: string; back_received_at: string; restarted: boolean; boot_time: string };
+
+/**
+ * The Mac mini watch as a pure function. Silent until a snapshot has ever arrived. Then one
+ * "silent" notice once the latest snapshot is more than 15 minutes old, none again while that
+ * notice is open, and one "back" notice when a newer snapshot arrives; `restarted` when its
+ * boot_time differs from the one seen when the silence was reported.
+ */
+export function decideOsWatch({ latest, open, nowIso }: OsWatchInput): OsWatchDecision {
+  if (!latest) return { action: 'none' };
+  if (open) {
+    if (latest.received_at > open.last_received_at) {
+      return {
+        action: 'back', last_received_at: open.last_received_at, back_received_at: latest.received_at,
+        restarted: latest.boot_time !== open.boot_time, boot_time: latest.boot_time,
+      };
+    }
+    return { action: 'none' };
+  }
+  if (Date.parse(nowIso) - Date.parse(latest.received_at) > OS_SILENT_AFTER_MS) {
+    return { action: 'silent', last_received_at: latest.received_at };
+  }
+  return { action: 'none' };
+}
+
+/** The plain title and message of a watch notice for Chief (to pass to Robert). */
+export function osWatchNotice(d: Exclude<OsWatchDecision, { action: 'none' }>, nowIso: string): { title: string; message: string } {
+  const last = ctLabel(d.last_received_at, nowIso);
+  if (d.action === 'silent') {
+    return {
+      title: 'Mac mini silent',
+      message: `No report from the Mac mini since ${last}. Scheduled agents and the Chief desk are not running.`,
+    };
+  }
+  const restart = d.restarted
+    ? ` It restarted (start-up time ${Number.isNaN(Date.parse(d.boot_time)) ? cap(d.boot_time, 40) : ctLabel(d.boot_time, nowIso)}).`
+    : '';
+  return {
+    title: 'Mac mini back',
+    message: `The Mac mini is reporting again at ${ctLabel(d.back_received_at, nowIso)}; it was silent after ${last}.${restart}`,
+  };
+}
+
+/**
+ * Every five minutes: run decideOsWatch over the stored state and post at most one
+ * `grok_task_chief` notify task (the Inbox Report's shape; no card, no Telegram). The notice and
+ * the state change are one transaction. Returns the task's event id, or null.
+ */
+export function runOsWatch(db: Database.Database, nowIso: string): number | null {
+  return db.transaction(() => {
+    const latest = db.prepare('SELECT received_at, boot_time FROM os_snapshot ORDER BY id DESC LIMIT 1').get() as
+      { received_at: string; boot_time: string } | undefined;
+    const state = db.prepare('SELECT * FROM os_watch_state WHERE id = 1').get() as
+      { silent_notice_at: string | null; silent_last_received_at: string | null; silent_boot_time: string | null } | undefined;
+    const open = state?.silent_notice_at && state.silent_last_received_at !== null && state.silent_boot_time !== null
+      ? { last_received_at: state.silent_last_received_at, boot_time: state.silent_boot_time }
+      : null;
+    const d = decideOsWatch({ latest: latest ?? null, open, nowIso });
+    if (d.action === 'none') return null;
+    const { title, message } = osWatchNotice(d, nowIso);
+    const id = insertEvent(db, {
+      source_hand: 'mcsecretary', brand_id: 'dearborn-denim', event_type: 'grok_task_chief', urgent: false,
+      payload: {
+        task_id: `os-watch-${d.action}-${nowIso.replace(/\D/g, '').slice(0, 14)}`,
+        kind: 'notify', notify: true, due: null, filed_by: 'mcsecretary', reply_type: null,
+        args: {
+          audience: 'for_rob', title, message, order_id: null,
+          deliver: 'Send this to Rob as it is. Do not forward it to any other bot, person or email.',
+        },
+      },
+    }, nowIso);
+    if (d.action === 'silent') {
+      db.prepare(`INSERT INTO os_watch_state (id, silent_notice_at, silent_last_received_at, silent_boot_time, silent_event_id, updated_at)
+        VALUES (1, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET silent_notice_at = excluded.silent_notice_at, silent_last_received_at = excluded.silent_last_received_at,
+          silent_boot_time = excluded.silent_boot_time, silent_event_id = excluded.silent_event_id, updated_at = excluded.updated_at`)
+        .run(nowIso, d.last_received_at, latest!.boot_time, id, nowIso);
+    } else {
+      db.prepare(`UPDATE os_watch_state SET silent_notice_at = NULL, silent_last_received_at = NULL, silent_boot_time = NULL,
+        back_event_id = ?, updated_at = ? WHERE id = 1`).run(id, nowIso);
+    }
+    return id;
   })();
 }
 

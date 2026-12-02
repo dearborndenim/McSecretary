@@ -7,6 +7,7 @@ import { initializeStaffUiSchema } from './staff-ui-queries.js';
 import { initializeOperatorSchema } from './operator-queries.js';
 import { initializeInboxSweepSchema } from './inbox-sweep-schema.js';
 import { initializeChiefDigestSchema } from './chief-digest-schema.js';
+import { initializeOsSchema } from './os-schema.js';
 
 export function initializeSchema(db: Database.Database): void {
   db.exec(`
@@ -73,4 +74,5 @@ export function initializeSchema(db: Database.Database): void {
   initializeOperatorSchema(db);
   initializeInboxSweepSchema(db);
   initializeChiefDigestSchema(db);
+  initializeOsSchema(db);
 }

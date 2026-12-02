@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Read-only view of McSecretary's approval cards, Telegram chat log and audit log.
-//   node scripts/mcs-read.js proposals|conversations|audit [--since ISO] [--status x] [--id n] [--user-id x] [--limit n]
+// Read-only view of McSecretary's approval cards, Telegram chat log, audit log and trust ledger.
+//   node scripts/mcs-read.js proposals|conversations|audit|trust [--since ISO] [--status x] [--id n] [--user-id x] [--limit n]
+// trust: every trust_ledger row (agent, brand_id, action_type, level, pinned); takes no flags.
 // Key: the grok-inbox line of ~/.foreman/agent-keys (mode 600, same file bin/grok-inbox.js reads).
 // Base URL: MCSECRETARY_URL from the environment, else ~/.foreman/env. The key is never printed.
 import fs from 'node:fs';
@@ -8,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const AGENT = 'grok-inbox';
-const VIEWS = ['proposals', 'conversations', 'audit'];
+const VIEWS = ['proposals', 'conversations', 'audit', 'trust'];
 const FLAGS = { '--since': 'since', '--status': 'status', '--id': 'id', '--user-id': 'user_id', '--limit': 'limit' };
 const home = process.env.FOREMAN_HOME || os.homedir();
 
@@ -43,6 +44,7 @@ function readBaseUrl() {
 const [view, ...rest] = process.argv.slice(2);
 if (!VIEWS.includes(view)) die(`usage: mcs-read ${VIEWS.join('|')} [--since ISO] [--status x] [--id n] [--user-id x] [--limit n]`);
 const qs = new URLSearchParams();
+if (view === 'trust' && rest.length > 0) die('trust takes no flags');
 for (let i = 0; i < rest.length; i += 2) {
   const name = FLAGS[rest[i]];
   if (!name || rest[i + 1] === undefined) die(`bad argument ${rest[i]}`);

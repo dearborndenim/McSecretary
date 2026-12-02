@@ -67,7 +67,7 @@ import { COMPANY_DOMAINS, GINA_ADDRESSES, domainOf, parseAccountingFlag, parseSw
 import { createRfqFilesRouter, rfqFilesDir } from './email/rfq-files.js';
 import { extractRfqOptions, saveRfqAttachments, postVendorQuote, sendRfqAcknowledgement } from './email/rfq-runtime.js';
 import { insertEvent } from './db/event-queries.js';
-import { runExpirySweep, runMissedDeliveryCheck, buildTrustMonthlySummary, buildAgentReview, trailingDaysSince, AGENT_REVIEW_DEFAULT_DAYS, AGENT_REVIEW_MAX_DAYS } from './spine/jobs.js';
+import { runExpirySweep, runMissedDeliveryCheck, runOsWatch, OS_WATCH_SCHEDULE, buildTrustMonthlySummary, buildAgentReview, trailingDaysSince, AGENT_REVIEW_DEFAULT_DAYS, AGENT_REVIEW_MAX_DAYS } from './spine/jobs.js';
 import { feedWatchConfigFromEnv, feedWatchEnabled, formatFeedSection, listFeedRows, loadFeedWatchConfig, runFeedWatch } from './spine/feed-watch.js';
 import { getCatalogue, checkCatalogueAgainstBrand } from './staff/catalogue.js';
 import { setStaffDeps, createWriteLimiter, executeStaffTool } from './staff/execute.js';
@@ -376,6 +376,18 @@ async function handleMissedDeliveryCheck(): Promise<void> {
   if (id === null) return;
   console.log(`Missed delivery check: alerted Chief (event #${id})`);
   try { spineWake?.('grok_task_chief', id); } catch (err) { console.error('Missed delivery wake failed:', err); }
+}
+
+/** Every 5 min: the Mac mini watch (Company OS 0.3). One notice to Chief when its snapshots stop for 15 min, one when they return; silent before the first snapshot. */
+async function handleOsWatch(): Promise<void> {
+  try {
+    const id = runOsWatch(db, new Date().toISOString());
+    if (id === null) return;
+    console.log(`OS watch: notice to Chief (event #${id})`);
+    try { spineWake?.('grok_task_chief', id); } catch (err) { console.error('OS watch wake failed:', err); }
+  } catch (err) {
+    console.error('OS watch failed:', err instanceof Error ? err.message : err);
+  }
 }
 
 let feedWatchRunning = false;
@@ -2074,6 +2086,7 @@ async function main() {
     { name: 'Briefing Audit Digest', schedule: '0 7 * * *', handler: handleBriefingSectionsAuditDigest, description: 'Daily 7 AM CT — summarize last 24h of /briefing-sections preference changes' },
     { name: 'Spine Sweep', schedule: '0 5 * * *', handler: handleSpineSweep, description: 'Daily 5 AM CT — expire stale proposals, report undrained events and failed runs' },
     { name: 'Missed Delivery Check', schedule: '20 * * * *', handler: handleMissedDeliveryCheck, description: 'Hourly — design sheets an agent has not taken in 24h, sent to Chief on grok_task_chief' },
+    { name: 'OS Watch', schedule: OS_WATCH_SCHEDULE, handler: handleOsWatch, description: 'Every 5 min — tells Chief once when the Mac mini stops posting snapshots for 15 min, and once when it is back (silent before the first snapshot)' },
     { name: 'Feed Watch', schedule: '40 * * * *', handler: handleFeedWatch, description: 'Hourly :40 — each hand\'s /api/integration/feeds; a feed turning bad goes to Chief on grok_task_chief (FEED_WATCH off|on)' },
     { name: 'Trust Monthly Summary', schedule: '0 7 1 * *', handler: handleTrustMonthlySummary, description: '1st of month 7 AM CT — per-agent trust ledger summary for promotion decisions' },
     { name: 'Lions Schedule Check', schedule: '0 6,12,18 * * *', handler: handleLionsCheck, description: '6 AM / noon / 6 PM CT — diff the CPS SCORE! sheet for South Loop Lions changes' },

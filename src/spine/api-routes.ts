@@ -25,8 +25,11 @@ import { upsertRun } from '../db/run-index-queries.js';
 import { listSweepLog } from '../db/inbox-sweep-schema.js';
 import { buildFeedsView, feedWatchEnabled, feedWatchLastRun, listFeedRows } from './feed-watch.js';
 import {
-  ADMIN_READ_DEFAULT_LIMIT, ADMIN_READ_MAX_LIMIT, listAdminAudit, listAdminConversations, listAdminProposals,
+  ADMIN_READ_DEFAULT_LIMIT, ADMIN_READ_MAX_LIMIT, listAdminAudit, listAdminConversations, listAdminProposals, listAdminTrust,
 } from './admin-read.js';
+import {
+  ackOsCommand, listUnackedOsCommands, OS_ACK_RESULT_MAX, OS_SNAPSHOT_MAX_BYTES, parseOsSnapshot, storeOsSnapshot,
+} from './os-store.js';
 import { listTrustRowsForAgent, promoteTrust, getTrustRow, TRUST_WILDCARD } from '../db/trust-queries.js';
 import type { Routed } from './router.js';
 import type { OutcomeInput, ProposalInput, RunIndexInput, SpineEventInput, TrustLevel } from './types.js';
@@ -59,6 +62,7 @@ const BRAND_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
 const NAME_MAX = 128;
 const MAX_PENDING_TYPES = 50;
+const OS_ACK_RE = /^\/spine\/os\/commands\/([1-9]\d{0,15})\/ack$/;
 const SWEEP_LOG_DEFAULT_LIMIT = 500;
 const SWEEP_LOG_MAX_LIMIT = 2000;
 // design-module's collections list (the Design Artist's first read) is already >1 MB
@@ -602,6 +606,58 @@ export function createSpineRouter(deps: SpineRouterDeps) {
           rows = listAdminAudit(deps.db, { since, limit });
         }
         json(res, 200, { rows, count: rows.length, limit });
+        return true;
+      }
+
+      // Every trust_ledger row with its pinned flag (read-only, no secrets in the table).
+      // Same grant as the admin views above: an entry with admin_read: true, never a key with no entry.
+      if (req.method === 'GET' && pathname === '/spine/admin/trust') {
+        if (!policy?.admin_read) return refuse(res, agent, 'read', 'admin/trust');
+        const rows = listAdminTrust(deps.db);
+        json(res, 200, { rows, count: rows.length });
+        return true;
+      }
+
+      // Company OS (plan 2026-12-01 package 0.3): the Mac mini's snapshot and its command queue.
+      // Granted only by an AGENT_POLICY entry with os_snapshot: true; a key with no entry is refused too.
+      if (pathname === '/spine/os/snapshot' || pathname === '/spine/os/commands' || OS_ACK_RE.test(pathname)) {
+        if (!policy?.os_snapshot) return refuse(res, agent, 'use', pathname.slice('/spine/'.length));
+        if (req.method === 'POST' && pathname === '/spine/os/snapshot') {
+          let raw: Buffer;
+          try {
+            raw = await readBodyBytes(req, OS_SNAPSHOT_MAX_BYTES);
+          } catch (err) {
+            if (!(err instanceof BodyTooLarge)) throw err;
+            res.writeHead(400, { 'Content-Type': 'application/json', Connection: 'close' });
+            res.end(JSON.stringify({ error: `snapshot is over ${OS_SNAPSHOT_MAX_BYTES} bytes (512 KB)` }), () => req.destroy());
+            return true;
+          }
+          const parsed = parseOsSnapshot(raw);
+          if (!parsed.ok) { json(res, 400, { error: parsed.error }); return true; }
+          const id = storeOsSnapshot(deps.db, parsed.body, parsed.bytes, deps.now());
+          json(res, 200, { id });
+          return true;
+        }
+        if (req.method === 'GET' && pathname === '/spine/os/commands') {
+          if (params.get('unacked') !== '1') { json(res, 400, { error: 'unacked=1 is required' }); return true; }
+          json(res, 200, { commands: listUnackedOsCommands(deps.db) });
+          return true;
+        }
+        const ack = OS_ACK_RE.exec(pathname);
+        if (req.method === 'POST' && ack) {
+          const parsed = await readObject(req, ['result']);
+          if ('error' in parsed) { json(res, 400, { error: parsed.error }); return true; }
+          const result = parsed.body.result;
+          if (typeof result !== 'string' || result.length > OS_ACK_RESULT_MAX) {
+            json(res, 400, { error: `result must be a string of at most ${OS_ACK_RESULT_MAX} characters` });
+            return true;
+          }
+          const r = ackOsCommand(deps.db, Number(ack[1]), result, deps.now());
+          if (r.status === 'not_found') { json(res, 404, { error: 'No such command' }); return true; }
+          json(res, 200, { ok: true, id: r.row!.id, acked_at: r.row!.acked_at, already_acked: r.status === 'already_acked' });
+          return true;
+        }
+        json(res, 405, { error: 'Method not allowed' });
         return true;
       }
 

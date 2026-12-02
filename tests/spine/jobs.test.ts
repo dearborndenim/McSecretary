@@ -5,7 +5,8 @@ import { insertProposal } from '../../src/db/proposal-queries.js';
 import { insertEvent } from '../../src/db/event-queries.js';
 import { upsertRun } from '../../src/db/run-index-queries.js';
 import { recordTrustDecision, promoteTrust } from '../../src/db/trust-queries.js';
-import { runExpirySweep, buildTrustMonthlySummary } from '../../src/spine/jobs.js';
+import { runExpirySweep, buildTrustMonthlySummary, decideOsWatch, osWatchNotice, runOsWatch } from '../../src/spine/jobs.js';
+import { storeOsSnapshot, type OsSnapshotBody } from '../../src/spine/os-store.js';
 
 const NOW = '2026-09-08T10:00:00.000Z';
 
@@ -77,5 +78,68 @@ describe('spine jobs', () => {
     expect(s).toContain('creative_request L1 · 2 as proposed · 1 edited · 0 rejected');
     expect(s).toContain('noop L2');
     expect(s).toContain('Reply "promote <agent> <action> <level>"');
+  });
+});
+
+describe('Mac mini watch (Company OS 0.3)', () => {
+  const T0 = '2026-12-02T15:02:00.000Z'; // 09:02 CT
+  const BOOT = '2026-11-28T15:02:00.000Z';
+  const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
+
+  it('is silent before any snapshot has ever arrived', () => {
+    expect(decideOsWatch({ latest: null, open: null, nowIso: at(600) })).toEqual({ action: 'none' });
+  });
+
+  it('posts one silent notice once the latest snapshot is over 15 minutes old', () => {
+    const latest = { received_at: T0, boot_time: BOOT };
+    expect(decideOsWatch({ latest, open: null, nowIso: at(15) })).toEqual({ action: 'none' });
+    const d = decideOsWatch({ latest, open: null, nowIso: at(16) });
+    expect(d).toEqual({ action: 'silent', last_received_at: T0 });
+    expect(osWatchNotice(d as Exclude<typeof d, { action: 'none' }>, at(16)).message)
+      .toBe('No report from the Mac mini since 09:02. Scheduled agents and the Chief desk are not running.');
+  });
+
+  it('does not repeat while the same silence lasts', () => {
+    const latest = { received_at: T0, boot_time: BOOT };
+    const open = { last_received_at: T0, boot_time: BOOT };
+    expect(decideOsWatch({ latest, open, nowIso: at(20) })).toEqual({ action: 'none' });
+    expect(decideOsWatch({ latest, open, nowIso: at(600) })).toEqual({ action: 'none' });
+  });
+
+  it('posts one back notice when a snapshot arrives again, and says restarted when boot_time changed', () => {
+    const open = { last_received_at: T0, boot_time: BOOT };
+    const same = decideOsWatch({ latest: { received_at: at(40), boot_time: BOOT }, open, nowIso: at(41) });
+    expect(same).toMatchObject({ action: 'back', restarted: false });
+    expect(osWatchNotice(same as Exclude<typeof same, { action: 'none' }>, at(41)).message)
+      .toBe('The Mac mini is reporting again at 09:42; it was silent after 09:02.');
+    const rebooted = decideOsWatch({ latest: { received_at: at(40), boot_time: at(38) }, open, nowIso: at(41) });
+    expect(rebooted).toMatchObject({ action: 'back', restarted: true });
+    expect(osWatchNotice(rebooted as Exclude<typeof rebooted, { action: 'none' }>, at(41)).message)
+      .toBe('The Mac mini is reporting again at 09:42; it was silent after 09:02. It restarted (start-up time 09:40).');
+  });
+
+  it('over the stored state: exactly one silent notice and one back notice to Chief, plain notify, no card', () => {
+    const db = new Database(':memory:'); initializeSchema(db);
+    const body = (boot: string) => ({ host: 'mac-mini', at: T0, boot_time: boot, fleet: {}, todo: [], inflight: [], projects: [], plan: {} }) as OsSnapshotBody;
+    expect(runOsWatch(db, at(60))).toBeNull(); // no snapshot ever
+    storeOsSnapshot(db, body(BOOT), 100, T0);
+    expect(runOsWatch(db, at(5))).toBeNull();
+    const silent = runOsWatch(db, at(20));
+    expect(silent).not.toBeNull();
+    expect(runOsWatch(db, at(25))).toBeNull();
+    expect(runOsWatch(db, at(90))).toBeNull();
+    storeOsSnapshot(db, body(at(92)), 100, at(95));
+    const back = runOsWatch(db, at(95));
+    expect(back).not.toBeNull();
+    expect(runOsWatch(db, at(100))).toBeNull();
+    const events = db.prepare("SELECT event_type, source_hand, payload FROM spine_events ORDER BY id").all() as { event_type: string; source_hand: string; payload: string }[];
+    expect(events.map((e) => e.event_type)).toEqual(['grok_task_chief', 'grok_task_chief']);
+    const [p1, p2] = events.map((e) => JSON.parse(e.payload));
+    expect(p1).toMatchObject({ kind: 'notify', notify: true, reply_type: null, filed_by: 'mcsecretary', args: { audience: 'for_rob', title: 'Mac mini silent' } });
+    expect(p2.args.message).toBe('The Mac mini is reporting again at 10:37; it was silent after 09:02. It restarted (start-up time 10:34).');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM proposals').get()).toEqual({ n: 0 });
+    // A second silence after the return is a new notice.
+    expect(runOsWatch(db, at(111))).not.toBeNull();
+    db.close();
   });
 });

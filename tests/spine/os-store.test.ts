@@ -1,0 +1,158 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import Database from 'better-sqlite3';
+import { initializeSchema } from '../../src/db/schema.js';
+import { initializeOsSchema } from '../../src/db/os-schema.js';
+import {
+  ackOsCommand, addOsCommand, buildOsDigestSection, getLatestOsSnapshot, listUnackedOsCommands, parseOsSnapshot, storeOsSnapshot,
+} from '../../src/spine/os-store.js';
+
+const NOW = '2026-12-02T15:05:00.000Z'; // 09:05 CT
+
+/** A snapshot as the Mac mini builds it (shape: plan 2026-12-01 "Shapes settled first" § 2 and § 4). */
+function fixture() {
+  return {
+    host: 'mac-mini', at: '2026-12-02T15:04:58.000Z', boot_time: '2026-11-28T15:02:00.000Z',
+    fleet: {
+      last_boot: '2026-11-28T15:02:00.000Z',
+      jobs: [{ label: 'com.mcmillan.agent-smoke', state: 'on' }],
+      drift: [
+        { label: 'production-planner', kind: 'parked_but_running', since: '2026-11-29', detail: 'parked, but loaded', your_move: 'Say "park it"' },
+        { label: 'grok-inbox', kind: 'schedule_differs_from_template', since: null, detail: '60 s vs 900 s', your_move: '' },
+      ],
+    },
+    todo: [
+      { id: 'fleet-signin', bucket: 'today', rank: 1, do: 'Sign Claude in again on the Mac mini', due_label: 'before Dec 3', project: '' },
+      { id: 'chief-L174', bucket: 'today', rank: 2, do: 'Decide the USAFA cadet tee bid', due_label: '' },
+      { id: 'w1', bucket: 'week', rank: 1, do: 'Read the pattern review', due_label: 'Dec 5' },
+      { id: 'l1', bucket: 'later', rank: 1, do: 'Name the flannel label', due_label: '' },
+    ],
+    inflight: [{ id: 'i1', what: 'Tech packs for knits', holder: 'technical-designer' }],
+    projects: [{ id: 'proj-floor-speed-somax', title: 'Floor speed', stage: 'weekly' }],
+    plan: { year: 2027, target_usd: 500000, gates: { q1: 'open' } },
+  };
+}
+
+describe('parseOsSnapshot (the POST /spine/os/snapshot boundary)', () => {
+  it('accepts a valid snapshot, and storing it makes it the latest', () => {
+    const db = new Database(':memory:'); initializeSchema(db);
+    const raw = JSON.stringify(fixture());
+    const parsed = parseOsSnapshot(Buffer.from(raw));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.bytes).toBe(Buffer.byteLength(raw));
+    const id = storeOsSnapshot(db, parsed.body, parsed.bytes, NOW);
+    const latest = getLatestOsSnapshot(db)!;
+    expect(latest).toMatchObject({ id, host: 'mac-mini', received_at: NOW, at: '2026-12-02T15:04:58.000Z', boot_time: '2026-11-28T15:02:00.000Z' });
+    expect(latest.body).toEqual(fixture());
+    db.close();
+  });
+
+  it('refuses an oversized snapshot, naming the limit', () => {
+    const big = { ...fixture(), plan: { blob: 'x'.repeat(512 * 1024) } };
+    expect(parseOsSnapshot(JSON.stringify(big))).toEqual({ ok: false, error: expect.stringMatching(/bytes; the limit is 524288 \(512 KB\)/) });
+  });
+
+  it('refuses a nested value in a row, naming the row and field', () => {
+    const nested = fixture();
+    (nested.todo[1] as Record<string, unknown>).merged = { from: ['a', 'b'] };
+    expect(parseOsSnapshot(JSON.stringify(nested))).toEqual({ ok: false, error: 'todo[1].merged must be a string or a number' });
+    const arrayInRow = fixture();
+    (arrayInRow.projects[0] as Record<string, unknown>).refs = [1];
+    expect(parseOsSnapshot(JSON.stringify(arrayInRow))).toEqual({ ok: false, error: 'projects[0].refs must be a string or a number' });
+  });
+
+  it('names the other faults', () => {
+    const f = fixture();
+    expect(parseOsSnapshot('{nope')).toEqual({ ok: false, error: 'snapshot is not valid JSON' });
+    expect(parseOsSnapshot('[]')).toEqual({ ok: false, error: 'snapshot must be a JSON object' });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, extra: 1 }))).toEqual({ ok: false, error: 'unknown field extra' });
+    const { plan: _p, ...noPlan } = f;
+    expect(parseOsSnapshot(JSON.stringify(noPlan))).toEqual({ ok: false, error: 'missing field plan' });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, boot_time: 5 }))).toEqual({ ok: false, error: expect.stringMatching(/^boot_time must be a non-empty string/) });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, fleet: [] }))).toEqual({ ok: false, error: 'fleet must be an object' });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, inflight: {} }))).toEqual({ ok: false, error: 'inflight must be an array' });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, todo: ['x'] }))).toEqual({ ok: false, error: 'todo[0] must be an object' });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, todo: [{ id: null }] }))).toEqual({ ok: false, error: 'todo[0].id must be a string or a number' });
+  });
+
+  it('keeps the latest and seven days of history', () => {
+    const db = new Database(':memory:'); initializeSchema(db);
+    const body = fixture();
+    storeOsSnapshot(db, body, 10, '2026-11-24T15:00:00.000Z'); // 8 days before NOW
+    storeOsSnapshot(db, body, 10, '2026-11-26T15:00:00.000Z'); // 6 days before NOW
+    const id = storeOsSnapshot(db, body, 10, NOW);
+    expect((db.prepare('SELECT received_at FROM os_snapshot ORDER BY id').all() as { received_at: string }[]).map((r) => r.received_at))
+      .toEqual(['2026-11-26T15:00:00.000Z', NOW]);
+    expect(getLatestOsSnapshot(db)!.id).toBe(id);
+    db.close();
+  });
+});
+
+describe('os_commands', () => {
+  let db: Database.Database;
+  beforeEach(() => { db = new Database(':memory:'); initializeSchema(db); });
+  afterEach(() => db.close());
+
+  it('queues tick and fact only, stores the text as data, lists unacked oldest first, acks once', () => {
+    const a = addOsCommand(db, { verb: 'tick', ref: 'fleet-signin', text: 'done' }, NOW);
+    const b = addOsCommand(db, { verb: 'fact', text: '$(rm -rf ~); Somax quote is $18.5k' }, NOW);
+    expect(() => addOsCommand(db, { verb: 'run', text: 'x' }, NOW)).toThrow('verb must be tick or fact');
+    expect(() => addOsCommand(db, { verb: 'fact', text: 'x'.repeat(2001) }, NOW)).toThrow(/at most 2000/);
+    expect(() => addOsCommand(db, { verb: 'tick', text: 'done' }, NOW)).toThrow(/needs the ref/);
+    expect(listUnackedOsCommands(db).map((c) => c.id)).toEqual([a.id, b.id]);
+    expect(listUnackedOsCommands(db)[1]!.text).toBe('$(rm -rf ~); Somax quote is $18.5k');
+
+    expect(ackOsCommand(db, a.id, 'ticked', '2026-12-02T15:10:00.000Z')).toMatchObject({ status: 'acked' });
+    expect(ackOsCommand(db, a.id, 'again', '2026-12-02T15:20:00.000Z'))
+      .toMatchObject({ status: 'already_acked', row: { acked_at: '2026-12-02T15:10:00.000Z', result: 'ticked' } });
+    expect(ackOsCommand(db, 999, 'x', NOW)).toEqual({ status: 'not_found' });
+    expect(listUnackedOsCommands(db).map((c) => c.id)).toEqual([b.id]);
+  });
+});
+
+describe('initializeOsSchema', () => {
+  it('is idempotent: creating twice keeps the same rows', () => {
+    const db = new Database(':memory:'); initializeSchema(db);
+    storeOsSnapshot(db, fixture(), 10, NOW);
+    addOsCommand(db, { verb: 'fact', text: 'one' }, NOW);
+    const dump = () => ({
+      snap: db.prepare('SELECT * FROM os_snapshot').all(),
+      cmds: db.prepare('SELECT * FROM os_commands').all(),
+      tables: db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'os_%' ORDER BY name").all(),
+    });
+    const before = dump();
+    initializeOsSchema(db);
+    initializeSchema(db);
+    expect(dump()).toEqual(before);
+    expect(before.tables).toEqual([{ name: 'os_commands' }, { name: 'os_snapshot' }, { name: 'os_watch_state' }]);
+    db.close();
+  });
+});
+
+describe('buildOsDigestSection', () => {
+  it('lists fleet moves, today rows and one counts line from a fixture snapshot', () => {
+    expect(buildOsDigestSection({ received_at: '2026-12-02T15:00:00.000Z', body: fixture() }, NOW)).toEqual([
+      'Fleet: production-planner: Say "park it"',
+      'Today: Sign Claude in again on the Mac mini (before Dec 3)',
+      'Today: Decide the USAFA cadet tee bid',
+      'Mac mini at 09:00: 1 fleet item needs Robert, 2 to do today, 1 this week, 4 on the list, 1 in flight, 1 project.',
+    ]);
+  });
+
+  it('is absent with no snapshot', () => {
+    expect(buildOsDigestSection(null, NOW)).toBeNull();
+  });
+
+  it('is one line saying since when once the snapshot is over 24 hours old', () => {
+    expect(buildOsDigestSection({ received_at: '2026-11-30T15:02:00.000Z', body: fixture() }, NOW))
+      .toEqual(['No report from the Mac mini since Nov 30 09:02; this section is out of date.']);
+  });
+
+  it('never runs past 12 lines', () => {
+    const f = fixture();
+    f.fleet.drift = Array.from({ length: 20 }, (_, i) => ({ label: `job-${i}`, kind: 'silent', since: null, detail: '', your_move: 'Look' }));
+    const lines = buildOsDigestSection({ received_at: NOW, body: f }, NOW)!;
+    expect(lines).toHaveLength(12);
+    expect(lines[11]).toMatch(/20 fleet items need Robert, .*; 11 more lines not shown\.$/);
+  });
+});

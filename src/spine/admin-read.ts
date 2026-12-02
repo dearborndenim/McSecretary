@@ -1,7 +1,7 @@
 /**
  * Read-only admin views for the Mac mini (GET /spine/admin/*): the Telegram
  * approval cards (proposals), what people said to McSecretary
- * (conversation_log) and audit_log. Granted only by an AGENT_POLICY entry with
+ * (conversation_log), audit_log and the trust ledger. Granted only by an AGENT_POLICY entry with
  * `admin_read: true` (the route check lives in api-routes.ts).
  *
  * Redaction, applied to everything returned:
@@ -18,6 +18,7 @@
 import type Database from 'better-sqlite3';
 import { getUserById } from '../db/user-queries.js';
 import { renderProposalCard } from './telegram-card.js';
+import { isPinned } from './gates.js';
 import type { ProposalRow } from './types.js';
 
 export const ADMIN_READ_DEFAULT_LIMIT = 200;
@@ -157,4 +158,21 @@ export function listAdminAudit(db: Database.Database, f: { since: string | null;
     details: jsonColumn(r.details),
     was_reversed: r.was_reversed === 1,
   }));
+}
+
+export interface AdminTrustRow {
+  agent: string;
+  brand_id: string;
+  action_type: string;
+  level: number;
+  /** The action type is a human gate (gates.ts): it never resolves above level 1, whatever the row says. */
+  pinned: boolean;
+}
+
+/** Every trust_ledger row (GET /spine/admin/trust), with whether its action type is pinned. Read-only. */
+export function listAdminTrust(db: Database.Database): AdminTrustRow[] {
+  const rows = db.prepare(
+    'SELECT agent, brand_id, action_type, level FROM trust_ledger ORDER BY agent, brand_id, action_type',
+  ).all() as Array<Omit<AdminTrustRow, 'pinned'>>;
+  return rows.map((r) => ({ ...r, pinned: isPinned(r.action_type) }));
 }

@@ -30,6 +30,11 @@ export interface AgentPolicyEntry {
    * inbox_sweep_log, only an entry can grant it; a key with no entry is refused.
    */
   admin_read: boolean;
+  /**
+   * POST /spine/os/snapshot, GET /spine/os/commands, POST /spine/os/commands/:id/ack (the Mac
+   * mini's Company OS report-in). Like inbox_sweep_log, only an entry can grant it.
+   */
+  os_snapshot: boolean;
   rate: { events_per_hour: number | null; proposals_per_hour: number | null; files_per_hour: number | null } | null;
 }
 export type AgentPolicy = Map<string, AgentPolicyEntry>;
@@ -42,7 +47,7 @@ export type AgentPolicy = Map<string, AgentPolicyEntry>;
 export const RESTRICTED_PREFIXES = ['grok-', 'cs-agent-alerts'];
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
-const ENTRY_FIELDS = ['propose', 'events', 'hands_proxy', 'outcomes', 'brands', 'runs', 'files', 'inbox_sweep_log', 'admin_read', 'rate'];
+const ENTRY_FIELDS = ['propose', 'events', 'hands_proxy', 'outcomes', 'brands', 'runs', 'files', 'inbox_sweep_log', 'admin_read', 'os_snapshot', 'rate'];
 const PROPOSE_FIELDS = ['hands', 'action_types'];
 const EVENTS_FIELDS = ['post_types', 'drain_types', 'source_hand'];
 const RATE_FIELDS = ['events_per_hour', 'proposals_per_hour', 'files_per_hour'];
@@ -137,6 +142,7 @@ function parseEntry(agent: string, raw: unknown): AgentPolicyEntry {
     files: parseFlag(agent, 'files', raw.files),
     inbox_sweep_log: parseFlag(agent, 'inbox_sweep_log', raw.inbox_sweep_log),
     admin_read: parseFlag(agent, 'admin_read', raw.admin_read),
+    os_snapshot: parseFlag(agent, 'os_snapshot', raw.os_snapshot),
     rate,
   };
 }

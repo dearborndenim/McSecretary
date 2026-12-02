@@ -4,6 +4,7 @@ import { initializeSchema } from '../../src/db/schema.js';
 import {
   getTrustLevel, recordTrustDecision, promoteTrust, demoteTrust, getTrustRow, trustSummarySince, listTrustRowsForAgent,
 } from '../../src/db/trust-queries.js';
+import { listAdminTrust } from '../../src/spine/admin-read.js';
 
 const K = { agent: 'marketing-manager', brand_id: 'dearborn-denim', action_type: 'creative_request' };
 const NOW = '2026-09-07T12:00:00.000Z';
@@ -133,5 +134,18 @@ describe('trust ledger', () => {
       expect(getTrustRow(db, K)).toMatchObject({ level: 3, approved_as_proposed: 1 });
       expect(getTrustLevel(db, K)).toBe(3);
     });
+  });
+});
+
+describe('trust reader (GET /spine/admin/trust)', () => {
+  it('returns every row with pinned set for a pinned action type and not for an unpinned one', () => {
+    const db = new Database(':memory:'); initializeSchema(db);
+    promoteTrust(db, K, 2, 'robert', NOW);
+    promoteTrust(db, { agent: 'designer', brand_id: 'knits', action_type: 'fabric_pick' }, 1, 'robert', NOW);
+    expect(listAdminTrust(db)).toEqual([
+      { agent: 'designer', brand_id: 'knits', action_type: 'fabric_pick', level: 1, pinned: true },
+      { agent: 'marketing-manager', brand_id: 'dearborn-denim', action_type: 'creative_request', level: 2, pinned: false },
+    ]);
+    db.close();
   });
 });
