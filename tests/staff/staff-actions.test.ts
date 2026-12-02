@@ -72,7 +72,7 @@ describe('staff-action catalogue validator (spec §5)', () => {
       'cs_assign_me', 'cs_close', 'cs_my_queue', 'cs_note', 'cs_reply', 'cs_search', 'cs_ticket',
       'customer_order_lookup', 'inventory_lookup', 'inventory_transfer', 'material_request', 'ops_note',
       'pickup_approve', 'pickup_collected', 'pickup_hold', 'pickup_mark_ready', 'pickup_release', 'pickup_reschedule', 'pickup_status',
-      'pos_status', 'production_lookup', 'store_inventory_set', 'vendor_create', 'vendor_po_approve', 'vendor_po_draft', 'vendor_po_lookup', 'vendor_po_receive',
+      'pos_status', 'production_lookup', 'stock_count', 'stock_receive', 'store_inventory_set', 'vendor_create', 'vendor_po_approve', 'vendor_po_draft', 'vendor_po_lookup', 'vendor_po_receive',
       'vendor_po_waiting',
     ]);
     // Inbound pickups (kanban Build P1): Robert alone approves a quote (cost bound to it), holds and releases; the driver group marks collected.
@@ -354,6 +354,38 @@ describe('purchasing lanes (spec 2026-10-31 §5.2, Build 4)', () => {
   });
 });
 
+describe('stock intake from a photo (spec 2026-12-01 receiving by photo)', () => {
+  const olivier = (): User => kristina({ id: 'olivier', name: 'Olivier', grants_json: '["receiving"]', location_id: null });
+
+  it('stock_receive books a no-PO receipt by item name with the receiver and the proposal-id key', () => {
+    const action = cat.actions.stock_receive!;
+    expect([action.hand, action.method, action.path, action.reversible, action.cost_usd, action.level_required, action.expires_hours, !!action.operator])
+      .toEqual(['kanban-purchaser', 'POST', '/api/integration/stock/receive', false, 0, 1, 24, true]);
+    const v = validateParams(action, { item: 'Upstate flannel', quantity: 1297.6, unit: 'yards', owner: 'VFC', received_on: '2026-11-09' });
+    const r = buildWriteProposal(action, (v as any).values, olivier(), brand, 'photo of the packing list', NOW) as any;
+    expect(r.built.input.action_payload).toEqual({
+      hand: 'kanban-purchaser', method: 'POST', path: '/api/integration/stock/receive',
+      body: { item: 'Upstate flannel', quantity: 1297.6, unit: 'yards', owner: 'VFC', received_on: '2026-11-09', received_by: 'Olivier', idempotency_key: '{{proposal.id}}' },
+    });
+    expect(r.built.summary).toBe('Receive 1297.6 yards of Upstate flannel (no PO)');
+    expect(validateParams(action, { quantity: 4, unit: 'rolls' })).toEqual({ ok: false, error: 'item is required' });
+  });
+
+  it('stock_count records a late shelf count by item name with the counter and the proposal-id key', () => {
+    const action = cat.actions.stock_count!;
+    expect([action.hand, action.method, action.path, action.reversible, action.cost_usd, action.level_required, action.expires_hours, !!action.operator])
+      .toEqual(['kanban-purchaser', 'POST', '/api/integration/stock/count', false, 0, 1, 24, true]);
+    const v = validateParams(action, { item: 'brown Carr', counted: 800, unit: 'yards', counted_on: '2026-11-10' });
+    const r = buildWriteProposal(action, (v as any).values, olivier(), brand, 'we have 800 yards of the brown Carr', NOW) as any;
+    expect(r.built.input.action_payload).toEqual({
+      hand: 'kanban-purchaser', method: 'POST', path: '/api/integration/stock/count',
+      body: { item: 'brown Carr', counted: 800, unit: 'yards', counted_on: '2026-11-10', counted_by: 'Olivier', idempotency_key: '{{proposal.id}}' },
+    });
+    expect(r.built.summary).toBe('Count brown Carr: 800 yards');
+    expect(validateParams(action, { counted: 0, unit: 'yards' })).toEqual({ ok: false, error: 'item is required' });
+  });
+});
+
 describe("cs-desk's 409s read for a person", () => {
   it('names the surviving ticket, the missing address, and a same-key request still in flight (which may have sent)', () => {
     expect(refusalDetail({ error: 'merged', into: 1050 })).toBe('ticket was merged into #1050; use ticket 1050 instead');
@@ -609,7 +641,7 @@ describe('OPERATOR direct-action limits (spec 2026-10-27, Robert\'s numbers)', (
     // material_request and vendor_po_draft (purchasing lanes 2026-10-31): a draft spends nothing on this path; kanban's lanes hold the money.
     // vendor_create (OP-20261102-004): Chief adds a vendor on Robert's request; it spends nothing.
     expect(operator).toEqual(['customer_order_lookup', 'inventory_lookup', 'inventory_transfer', 'material_request', 'pickup_status', 'pos_status',
-      'production_lookup', 'store_inventory_set', 'vendor_create', 'vendor_po_draft', 'vendor_po_lookup', 'vendor_po_receive', 'vendor_po_waiting']);
+      'production_lookup', 'stock_count', 'stock_receive', 'store_inventory_set', 'vendor_create', 'vendor_po_draft', 'vendor_po_lookup', 'vendor_po_receive', 'vendor_po_waiting']);
   });
 
   it('validates the operator block and the brand locations registry at boot', () => {

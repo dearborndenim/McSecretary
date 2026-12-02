@@ -28,7 +28,8 @@ import { staffActionIdsForUser, unsatisfiedBindings, type StaffUser } from './to
 
 export const REQUEST_TEXT_CAP = 300;
 const EVIDENCE_ARRAY_CAP = 500;
-const DETAIL_CAP = 300;
+/** Room for kanban's eight candidates with SKU and owner (stock_receive/stock_count 409 ambiguous). */
+const DETAIL_CAP = 600;
 export const WRITES_PER_HOUR = 30;
 
 /** What staff hear a hand called. */
@@ -320,10 +321,19 @@ export function refusalDetail(body: unknown, fallback?: string): string {
     if (Array.isArray(body.candidates) && body.candidates.length > 0) {
       const names = body.candidates.slice(0, 8).map((c) => {
         if (typeof c === 'string') return c;
-        if (isObj(c)) return String(c.name ?? c.material_name ?? c.sku ?? JSON.stringify(c));
-        return String(c);
+        if (!isObj(c)) return String(c);
+        const name = String(c.name ?? c.material_name ?? c.sku ?? JSON.stringify(c));
+        // kanban's stock routes name each candidate by SKU and owner: two owners' "Evergreen" must read apart.
+        const tags = [c.name != null && typeof c.sku === 'string' ? c.sku : null, typeof c.owner === 'string' && c.owner ? `owner ${c.owner}` : null].filter(Boolean);
+        return tags.length ? `${name} (${tags.join(', ')})` : name;
       });
       parts.push(`candidates: ${names.join('; ')}`);
+    }
+    // kanban's stock/receive 409 on_open_po: the goods belong on a vendor PO, so name the PO numbers.
+    if (body.error === 'on_open_po' && Array.isArray(body.pos) && body.pos.length > 0) {
+      const pos = body.pos.slice(0, 8).filter(isObj).map((p) =>
+        `PO ${String(p.po_number)}${typeof p.remaining === 'number' ? ` (${p.remaining} left)` : ''}`);
+      parts.push(`it is on open vendor ${pos.join(', ')}; receive it there with vendor_po_receive`);
     }
     if (typeof body.sku_class === 'string') parts.push(`SKU class: ${body.sku_class}`);
     if (parts.length > 0) return cap(parts.join(' — '), DETAIL_CAP);
