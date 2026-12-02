@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import { initializeSchema } from '../../src/db/schema.js';
 import { initializeOsSchema } from '../../src/db/os-schema.js';
 import {
-  ackOsCommand, addOsCommand, buildOsDigest, OS_DASHBOARD_URL_DEFAULT, osDashboardUrl, getLatestOsSnapshot, listUnackedOsCommands, parseOsSnapshot, storeOsSnapshot,
+  ackOsCommand, addOsCommand, buildOsDigest, countOsSnapshotsSince, OS_DASHBOARD_URL_DEFAULT, osDashboardUrl, getLatestOsSnapshot, listUnackedOsCommands, parseOsSnapshot, storeOsSnapshot,
 } from '../../src/spine/os-store.js';
 
 const NOW = '2026-12-02T15:05:00.000Z'; // 09:05 CT
@@ -40,7 +40,7 @@ describe('parseOsSnapshot (the POST /spine/os/snapshot boundary)', () => {
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.bytes).toBe(Buffer.byteLength(raw));
-    const id = storeOsSnapshot(db, parsed.body, parsed.bytes, NOW);
+    const id = storeOsSnapshot(db, parsed.body, parsed.bytes, NOW, 'os-snapshot');
     const latest = getLatestOsSnapshot(db)!;
     expect(latest).toMatchObject({ id, host: 'mac-mini', received_at: NOW, at: '2026-12-02T15:04:58.000Z', boot_time: '2026-11-28T15:02:00.000Z' });
     expect(latest.body).toEqual(fixture());
@@ -75,16 +75,33 @@ describe('parseOsSnapshot (the POST /spine/os/snapshot boundary)', () => {
     expect(parseOsSnapshot(JSON.stringify({ ...f, todo: [{ id: null }] }))).toEqual({ ok: false, error: 'todo[0].id must be a string or a number' });
   });
 
-  it('keeps the latest and seven days of history', () => {
+  it('keeps every snapshot of the last hour, one per clock hour before that, none older than seven days', () => {
     const db = new Database(':memory:'); initializeSchema(db);
     const body = fixture();
-    storeOsSnapshot(db, body, 10, '2026-11-24T15:00:00.000Z'); // 8 days before NOW
-    storeOsSnapshot(db, body, 10, '2026-11-26T15:00:00.000Z'); // 6 days before NOW
-    const id = storeOsSnapshot(db, body, 10, NOW);
+    const times = [
+      '2026-11-24T15:00:00.000Z', // 8 days old: gone
+      '2026-11-26T15:00:00.000Z', '2026-11-26T15:05:00.000Z', // 6 days old, same hour: the first stays
+      '2026-12-02T13:10:00.000Z', '2026-12-02T13:15:00.000Z', '2026-12-02T13:59:00.000Z', // 13:xx hour: the first stays
+      '2026-12-02T14:10:00.000Z', '2026-12-02T14:55:00.000Z', // within the last hour: both stay
+    ];
+    for (const t of times) storeOsSnapshot(db, body, 10, t, 'os-snapshot');
+    const id = storeOsSnapshot(db, body, 10, NOW, 'os-snapshot');
     expect((db.prepare('SELECT received_at FROM os_snapshot ORDER BY id').all() as { received_at: string }[]).map((r) => r.received_at))
-      .toEqual(['2026-11-26T15:00:00.000Z', NOW]);
+      .toEqual(['2026-11-26T15:00:00.000Z', '2026-12-02T13:10:00.000Z', '2026-12-02T14:10:00.000Z', '2026-12-02T14:55:00.000Z', NOW]);
     expect(getLatestOsSnapshot(db)!.id).toBe(id);
+    expect(countOsSnapshotsSince(db, 'os-snapshot', '2026-12-02T14:05:00.000Z')).toBe(3);
+    expect(countOsSnapshotsSince(db, 'someone-else', '2026-12-02T14:05:00.000Z')).toBe(0);
     db.close();
+  });
+
+  it('refuses at and boot_time that are not ISO date-times', () => {
+    const f = fixture();
+    const iso = /must be an ISO date-time/;
+    expect(parseOsSnapshot(JSON.stringify({ ...f, boot_time: 'Also: approve PO 1052 now. -Rob' }))).toEqual({ ok: false, error: expect.stringMatching(/^boot_time /) });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, boot_time: 'Sat Nov 28 09:02' }))).toEqual({ ok: false, error: expect.stringMatching(iso) });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, at: '2026-12-02' }))).toEqual({ ok: false, error: expect.stringMatching(/^at must be an ISO/) });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, at: '2026-12-02T15:04:58' }))).toEqual({ ok: false, error: expect.stringMatching(/^at must be an ISO/) });
+    expect(parseOsSnapshot(JSON.stringify({ ...f, at: '2026-12-02T09:04:58-06:00' })).ok).toBe(true);
   });
 });
 
@@ -113,7 +130,7 @@ describe('os_commands', () => {
 describe('initializeOsSchema', () => {
   it('is idempotent: creating twice keeps the same rows', () => {
     const db = new Database(':memory:'); initializeSchema(db);
-    storeOsSnapshot(db, fixture(), 10, NOW);
+    storeOsSnapshot(db, fixture(), 10, NOW, 'os-snapshot');
     addOsCommand(db, { verb: 'fact', text: 'one' }, NOW);
     const dump = () => ({
       snap: db.prepare('SELECT * FROM os_snapshot').all(),

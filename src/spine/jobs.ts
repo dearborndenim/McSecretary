@@ -6,7 +6,6 @@ import { listReviewProposals, listReviewRuns, listReviewTrust } from '../db/revi
 import { computeAgentReview, formatAgentReview } from './agent-review.js';
 import { expireAndNotify } from './decision-events.js';
 import { ctLabel } from './os-store.js';
-import { cap } from './json-object.js';
 import type { ProposalRow } from './types.js';
 
 const LIST_CAP = 10;
@@ -88,79 +87,81 @@ export function runMissedDeliveryCheck(db: Database.Database, nowIso: string): n
   })();
 }
 
-/** No snapshot for this long after the latest one = the Mac mini is silent (Company OS § 4). */
+/** No contact (an authenticated post to /spine/os/snapshot) for this long = the Mac mini is silent (Company OS § 4). */
 export const OS_SILENT_AFTER_MS = 15 * 60_000;
 export const OS_WATCH_SCHEDULE = '*/5 * * * *';
+/** Boot times further apart than this mean the Mac mini restarted (a second or two is clock noise). */
+export const OS_RESTART_MIN_MS = 60_000;
 
 export interface OsWatchInput {
-  /** The latest snapshot ever received (McSecretary's received_at), or null before the first. */
+  /** The latest snapshot ever stored (McSecretary's received_at), or null before the first valid one. */
   latest: { received_at: string; boot_time: string } | null;
-  /** The open "silent" notice: the latest snapshot as it was when the silence was reported. */
-  open: { last_received_at: string; boot_time: string } | null;
+  /** The latest authenticated post to /spine/os/snapshot, accepted or refused (null: none recorded). */
+  lastContactAt: string | null;
+  /** The open "silent" notice: the last contact and the stored boot_time when the silence was reported. */
+  open: { last_contact_at: string; boot_time: string } | null;
+  /** When this process's watch started: no "silent" until it has itself watched for 15 minutes. */
+  watchingSince: string;
   nowIso: string;
 }
 
 export type OsWatchDecision =
   | { action: 'none' }
-  | { action: 'silent'; last_received_at: string }
-  | { action: 'back'; last_received_at: string; back_received_at: string; restarted: boolean; boot_time: string };
+  | { action: 'silent'; last_contact_at: string }
+  | { action: 'back'; last_contact_at: string; back_at: string; restarted: boolean; boot_time: string };
 
 /**
- * The Mac mini watch as a pure function. Silent until a snapshot has ever arrived. Then one
- * "silent" notice once the latest snapshot is more than 15 minutes old, none again while that
- * notice is open, and one "back" notice when a newer snapshot arrives; `restarted` when its
- * boot_time differs from the one seen when the silence was reported.
+ * The Mac mini watch as a pure function. Nothing until a valid snapshot has ever been stored. Then
+ * one "silent" notice once there has been no contact (accepted or refused post) for more than 15
+ * minutes, but only after this process has been watching for 15 minutes (so McSecretary's own
+ * downtime never reads as the Mac's silence); none again while that notice is open; one "back"
+ * notice at the next contact, `restarted` when the stored boot_time moved by more than a minute.
  */
-export function decideOsWatch({ latest, open, nowIso }: OsWatchInput): OsWatchDecision {
+export function decideOsWatch({ latest, lastContactAt, open, watchingSince, nowIso }: OsWatchInput): OsWatchDecision {
   if (!latest) return { action: 'none' };
+  const contact = lastContactAt !== null && lastContactAt > latest.received_at ? lastContactAt : latest.received_at;
   if (open) {
-    if (latest.received_at > open.last_received_at) {
-      return {
-        action: 'back', last_received_at: open.last_received_at, back_received_at: latest.received_at,
-        restarted: latest.boot_time !== open.boot_time, boot_time: latest.boot_time,
-      };
+    if (contact > open.last_contact_at) {
+      const restarted = Math.abs(Date.parse(latest.boot_time) - Date.parse(open.boot_time)) > OS_RESTART_MIN_MS;
+      return { action: 'back', last_contact_at: open.last_contact_at, back_at: contact, restarted, boot_time: latest.boot_time };
     }
     return { action: 'none' };
   }
-  if (Date.parse(nowIso) - Date.parse(latest.received_at) > OS_SILENT_AFTER_MS) {
-    return { action: 'silent', last_received_at: latest.received_at };
-  }
+  const now = Date.parse(nowIso);
+  if (now - Date.parse(watchingSince) < OS_SILENT_AFTER_MS) return { action: 'none' };
+  if (now - Date.parse(contact) > OS_SILENT_AFTER_MS) return { action: 'silent', last_contact_at: contact };
   return { action: 'none' };
 }
 
-/** The plain title and message of a watch notice for Chief (to pass to Robert). */
+/** The plain title and message of a watch notice for Chief (to pass to Robert). Only what is known. */
 export function osWatchNotice(d: Exclude<OsWatchDecision, { action: 'none' }>, nowIso: string): { title: string; message: string } {
-  const last = ctLabel(d.last_received_at, nowIso);
+  const last = ctLabel(d.last_contact_at, nowIso);
   if (d.action === 'silent') {
-    return {
-      title: 'Mac mini silent',
-      message: `No report from the Mac mini since ${last}. Scheduled agents and the Chief desk are not running.`,
-    };
+    return { title: 'Mac mini silent', message: `No report from the Mac mini since ${last}.` };
   }
-  const restart = d.restarted
-    ? ` It restarted (start-up time ${Number.isNaN(Date.parse(d.boot_time)) ? cap(d.boot_time, 40) : ctLabel(d.boot_time, nowIso)}).`
-    : '';
+  const restart = d.restarted ? ` It restarted (start-up time ${ctLabel(d.boot_time, nowIso)}).` : '';
   return {
     title: 'Mac mini back',
-    message: `The Mac mini is reporting again at ${ctLabel(d.back_received_at, nowIso)}; it was silent after ${last}.${restart}`,
+    message: `The Mac mini is reporting again at ${ctLabel(d.back_at, nowIso)}; nothing came from it after ${last}.${restart}`,
   };
 }
 
 /**
  * Every five minutes: run decideOsWatch over the stored state and post at most one
  * `grok_task_chief` notify task (the Inbox Report's shape; no card, no Telegram). The notice and
- * the state change are one transaction. Returns the task's event id, or null.
+ * the state change are one transaction. `watchingSince` is when this process started watching.
+ * Returns the task's event id, or null.
  */
-export function runOsWatch(db: Database.Database, nowIso: string): number | null {
+export function runOsWatch(db: Database.Database, nowIso: string, watchingSince: string): number | null {
   return db.transaction(() => {
     const latest = db.prepare('SELECT received_at, boot_time FROM os_snapshot ORDER BY id DESC LIMIT 1').get() as
       { received_at: string; boot_time: string } | undefined;
     const state = db.prepare('SELECT * FROM os_watch_state WHERE id = 1').get() as
-      { silent_notice_at: string | null; silent_last_received_at: string | null; silent_boot_time: string | null } | undefined;
-    const open = state?.silent_notice_at && state.silent_last_received_at !== null && state.silent_boot_time !== null
-      ? { last_received_at: state.silent_last_received_at, boot_time: state.silent_boot_time }
+      { last_contact_at: string | null; silent_notice_at: string | null; silent_last_contact_at: string | null; silent_boot_time: string | null } | undefined;
+    const open = state?.silent_notice_at && state.silent_last_contact_at !== null && state.silent_boot_time !== null
+      ? { last_contact_at: state.silent_last_contact_at, boot_time: state.silent_boot_time }
       : null;
-    const d = decideOsWatch({ latest: latest ?? null, open, nowIso });
+    const d = decideOsWatch({ latest: latest ?? null, lastContactAt: state?.last_contact_at ?? null, open, watchingSince, nowIso });
     if (d.action === 'none') return null;
     const { title, message } = osWatchNotice(d, nowIso);
     const id = insertEvent(db, {
@@ -175,13 +176,13 @@ export function runOsWatch(db: Database.Database, nowIso: string): number | null
       },
     }, nowIso);
     if (d.action === 'silent') {
-      db.prepare(`INSERT INTO os_watch_state (id, silent_notice_at, silent_last_received_at, silent_boot_time, silent_event_id, updated_at)
+      db.prepare(`INSERT INTO os_watch_state (id, silent_notice_at, silent_last_contact_at, silent_boot_time, silent_event_id, updated_at)
         VALUES (1, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET silent_notice_at = excluded.silent_notice_at, silent_last_received_at = excluded.silent_last_received_at,
+        ON CONFLICT(id) DO UPDATE SET silent_notice_at = excluded.silent_notice_at, silent_last_contact_at = excluded.silent_last_contact_at,
           silent_boot_time = excluded.silent_boot_time, silent_event_id = excluded.silent_event_id, updated_at = excluded.updated_at`)
-        .run(nowIso, d.last_received_at, latest!.boot_time, id, nowIso);
+        .run(nowIso, d.last_contact_at, latest!.boot_time, id, nowIso);
     } else {
-      db.prepare(`UPDATE os_watch_state SET silent_notice_at = NULL, silent_last_received_at = NULL, silent_boot_time = NULL,
+      db.prepare(`UPDATE os_watch_state SET silent_notice_at = NULL, silent_last_contact_at = NULL, silent_boot_time = NULL,
         back_event_id = ?, updated_at = ? WHERE id = 1`).run(id, nowIso);
     }
     return id;

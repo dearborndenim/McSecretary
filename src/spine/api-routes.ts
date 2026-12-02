@@ -28,7 +28,8 @@ import {
   ADMIN_READ_DEFAULT_LIMIT, ADMIN_READ_MAX_LIMIT, listAdminAudit, listAdminConversations, listAdminProposals, listAdminTrust,
 } from './admin-read.js';
 import {
-  ackOsCommand, listUnackedOsCommands, OS_ACK_RESULT_MAX, OS_SNAPSHOT_MAX_BYTES, parseOsSnapshot, storeOsSnapshot,
+  ackOsCommand, countOsSnapshotsSince, listUnackedOsCommands, OS_ACK_RESULT_MAX, OS_SNAPSHOT_MAX_BYTES, OS_SNAPSHOTS_PER_HOUR,
+  parseOsSnapshot, recordOsContact, storeOsSnapshot,
 } from './os-store.js';
 import { listTrustRowsForAgent, promoteTrust, getTrustRow, TRUST_WILDCARD } from '../db/trust-queries.js';
 import type { Routed } from './router.js';
@@ -623,18 +624,31 @@ export function createSpineRouter(deps: SpineRouterDeps) {
       if (pathname === '/spine/os/snapshot' || pathname === '/spine/os/commands' || OS_ACK_RE.test(pathname)) {
         if (!policy?.os_snapshot) return refuse(res, agent, 'use', pathname.slice('/spine/'.length));
         if (req.method === 'POST' && pathname === '/spine/os/snapshot') {
+          // Every post that gets this far is contact from the Mac mini, accepted or refused; a refusal is
+          // logged (status and fault, never the body) and sends no notice.
+          const refuseSnapshot = (status: number, error: string, close = false): true => {
+            const now = deps.now();
+            recordOsContact(deps.db, now, status, error);
+            console.warn(`OS snapshot refused from ${agent}: ${status} ${error}`);
+            res.writeHead(status, { 'Content-Type': 'application/json', ...(close ? { Connection: 'close' } : {}) });
+            res.end(JSON.stringify({ error }), close ? () => req.destroy() : undefined);
+            return true;
+          };
+          if (countOsSnapshotsSince(deps.db, agent, hourAgo()) >= OS_SNAPSHOTS_PER_HOUR) {
+            return refuseSnapshot(429, `policy: ${agent} is over ${OS_SNAPSHOTS_PER_HOUR} snapshots per hour`);
+          }
           let raw: Buffer;
           try {
             raw = await readBodyBytes(req, OS_SNAPSHOT_MAX_BYTES);
           } catch (err) {
             if (!(err instanceof BodyTooLarge)) throw err;
-            res.writeHead(400, { 'Content-Type': 'application/json', Connection: 'close' });
-            res.end(JSON.stringify({ error: `snapshot is over ${OS_SNAPSHOT_MAX_BYTES} bytes (512 KB)` }), () => req.destroy());
-            return true;
+            return refuseSnapshot(400, `snapshot is over ${OS_SNAPSHOT_MAX_BYTES} bytes (512 KB)`, true);
           }
           const parsed = parseOsSnapshot(raw);
-          if (!parsed.ok) { json(res, 400, { error: parsed.error }); return true; }
-          const id = storeOsSnapshot(deps.db, parsed.body, parsed.bytes, deps.now());
+          if (!parsed.ok) return refuseSnapshot(400, parsed.error);
+          const now = deps.now();
+          const id = storeOsSnapshot(deps.db, parsed.body, parsed.bytes, now, agent);
+          recordOsContact(deps.db, now, 200, null);
           json(res, 200, { id });
           return true;
         }

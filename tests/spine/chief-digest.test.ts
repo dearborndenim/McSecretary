@@ -179,7 +179,7 @@ describe('buildChiefDigest', () => {
 
     it('a fresh snapshot appends exactly one line and small counts; notify unchanged', async () => {
       const before = await buildChiefDigest(deps(fakeGraph(), AT));
-      storeOsSnapshot(db, snapshot(), 100, '2026-11-10T17:55:00.000Z');
+      storeOsSnapshot(db, snapshot(), 100, '2026-11-10T17:55:00.000Z', 'os-snapshot');
       const built = await buildChiefDigest(deps(fakeGraph(), '2026-11-10T18:00:01.000Z'));
       const lines = (built.args.message as string).split('\n');
       expect(lines).toEqual([
@@ -192,7 +192,7 @@ describe('buildChiefDigest', () => {
     });
 
     it('a snapshot over 24 hours old: the one line says since when; the URL comes from OS_DASHBOARD_URL', async () => {
-      storeOsSnapshot(db, snapshot(), 100, '2026-11-09T15:02:00.000Z');
+      storeOsSnapshot(db, snapshot(), 100, '2026-11-09T15:02:00.000Z', 'os-snapshot');
       const built = await buildChiefDigest({ ...deps(fakeGraph(), AT), env: { ...ENV, OS_DASHBOARD_URL: 'https://example.test/dash' } });
       expect((built.args.message as string).split('\n')[1]).toBe('No report from the Mac mini since Nov 9 09:02. https://example.test/dash');
       expect((built.args.message as string).split('\n')).toHaveLength(2);

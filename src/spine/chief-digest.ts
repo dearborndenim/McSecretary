@@ -431,10 +431,15 @@ export async function buildChiefDigest(d: DigestDeps): Promise<BuiltDigest> {
   // Company OS (plan 2026-12-01 package 0.3): one line at the end of `message` pointing at the
   // dashboard, plus small counts in args.os. Nothing at all until the Mac mini has posted a snapshot.
   // It never changes `notify` or anything else the digest does; the list itself is not repeated here.
-  const os = buildOsDigest(getLatestOsSnapshot(d.db), nowIso, osDashboardUrl(d.env));
-  if (os) {
-    args.message = `${args.message as string}\n${os.line}`;
-    args.os = os.os;
+  try {
+    const os = buildOsDigest(getLatestOsSnapshot(d.db), nowIso, osDashboardUrl(d.env));
+    if (os) {
+      args.message = `${args.message as string}\n${os.line}`;
+      args.os = os.os;
+    }
+  } catch (err) {
+    // A broken OS part must never cost the digest: no line, no args.os.
+    d.log?.(`chief digest ${digestId}: OS line skipped: ${err instanceof Error ? err.message : String(err)}`);
   }
   const notify = drafts.length > 0 || sweep.left_in_inbox.length > 0;
 

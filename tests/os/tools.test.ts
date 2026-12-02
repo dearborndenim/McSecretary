@@ -71,7 +71,7 @@ describe('read tools', () => {
   });
 
   it('os_todo: listed columns only, bucket then rank order, cleaned and capped values', () => {
-    storeOsSnapshot(db, fixture(), 10, RECEIVED);
+    storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot');
     const out = structured(callOsTool(db, 'os_todo', {}, NOW, CALLER));
     expect(out).toMatchObject({ as_of: '2026-12-02T14:59:58.000Z', received_at: RECEIVED, stale: false, note: OS_NOTE });
     expect(out.truncated).toBeUndefined();
@@ -86,13 +86,13 @@ describe('read tools', () => {
   });
 
   it('marks stale once received_at is more than 15 minutes old', () => {
-    storeOsSnapshot(db, fixture(), 10, RECEIVED);
+    storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot');
     expect(structured(callOsTool(db, 'os_todo', {}, '2026-12-02T15:15:00.000Z', CALLER)).stale).toBe(false);
     expect(structured(callOsTool(db, 'os_todo', {}, '2026-12-02T15:15:01.000Z', CALLER)).stale).toBe(true);
   });
 
   it('os_inflight and os_projects keep only their columns', () => {
-    storeOsSnapshot(db, fixture(), 10, RECEIVED);
+    storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot');
     const inflight = structured(callOsTool(db, 'os_inflight', {}, NOW, CALLER)).rows as Array<Record<string, unknown>>;
     expect(inflight[0]).toEqual({ id: 'i1', what: 'Tech packs', who: 'technical-designer', started: '2026-12-01T10:00:00Z', state: null, expect: null, needs_you: null });
     const projects = structured(callOsTool(db, 'os_projects', {}, NOW, CALLER)).rows as Array<Record<string, unknown>>;
@@ -100,7 +100,7 @@ describe('read tools', () => {
   });
 
   it('os_fleet: one row per entry of the three arrays with part, scalars in fleet_meta', () => {
-    storeOsSnapshot(db, fixture(), 10, RECEIVED);
+    storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot');
     const out = structured(callOsTool(db, 'os_fleet', {}, NOW, CALLER));
     expect(out.rows).toEqual([
       { part: 'jobs', label: 'com.example.smoke', state: 'on', runs: 3 },
@@ -116,7 +116,7 @@ describe('read tools', () => {
       ...Array.from({ length: 50 }, (_, i) => ({ id: `t${i}`, bucket: 'today', rank: i, do: 'd'.repeat(300) })),
       ...Array.from({ length: 150 }, (_, i) => ({ id: `l${i}`, bucket: 'later', rank: i, do: 'd'.repeat(300) })),
     ];
-    storeOsSnapshot(db, body, 10, RECEIVED);
+    storeOsSnapshot(db, body, 10, RECEIVED, 'os-snapshot');
     const r = callOsTool(db, 'os_todo', {}, NOW, CALLER)!;
     expect(JSON.stringify(r).length).toBeLessThanOrEqual(100_000);
     const out = structured(r);
@@ -132,7 +132,7 @@ describe('read tools', () => {
     body.inflight = Array.from({ length: 300 }, (_, i) => ({
       id: `i${i}`, what: 'w'.repeat(450), started: new Date(Date.UTC(2026, 10, 1) + i * 3_600_000).toISOString(),
     }));
-    storeOsSnapshot(db, body, 10, RECEIVED);
+    storeOsSnapshot(db, body, 10, RECEIVED, 'os-snapshot');
     const r = callOsTool(db, 'os_inflight', {}, NOW, CALLER)!;
     expect(JSON.stringify(r).length).toBeLessThanOrEqual(100_000);
     const out = structured(r);
@@ -148,7 +148,7 @@ describe('read tools', () => {
 });
 
 describe('os_tick', () => {
-  beforeEach(() => { storeOsSnapshot(db, fixture(), 10, RECEIVED); });
+  beforeEach(() => { storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot'); });
 
   it('queues a tick on a listed row', () => {
     const out = structured(callOsTool(db, 'os_tick', { ref: 't1', action: 'done' }, NOW, CALLER));
@@ -272,7 +272,7 @@ describe('MCP messages (recorded request bodies)', () => {
   });
 
   it('tools/call runs a tool; an unknown tool is -32602 and adds nothing', () => {
-    storeOsSnapshot(db, fixture(), 10, RECEIVED);
+    storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot');
     const ok = send('{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"os_tick","arguments":{"ref":"t1","action":"done"}}}');
     expect((ok.body!.result as { structuredContent: unknown }).structuredContent).toMatchObject({ queued: true, duplicate: false });
     expect(send('{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"os_delete_all","arguments":{}}}'))

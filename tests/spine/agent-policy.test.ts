@@ -52,6 +52,13 @@ describe('parseAgentPolicy', () => {
     }
   });
 
+  it('refuses to boot with an os-snapshot or runner key that has no entry', () => {
+    expect(() => parseAgentPolicy('{}', ['os-snapshot'])).toThrow('AGENT_KEYS agent os-snapshot must have an AGENT_POLICY entry');
+    expect(() => parseAgentPolicy('{"os-snapshot":{"os_snapshot":true}}', ['os-snapshot', 'runner']))
+      .toThrow('AGENT_KEYS agent runner must have an AGENT_POLICY entry');
+    expect(parseAgentPolicy('{"os-snapshot":{"os_snapshot":true},"runner":{"runs":true}}', ['os-snapshot', 'runner']).get('runner')!.runs).toBe(true);
+  });
+
   it('defaults everything an entry does not grant to refused', () => {
     const p = parseAgentPolicy('{"grok-task":{"events":{"post_types":["grok_task_*"]}}}', ['grok-task']);
     expect(p.get('grok-task')).toEqual({

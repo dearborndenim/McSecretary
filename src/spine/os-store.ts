@@ -15,6 +15,12 @@ import { cap, isPlainObject } from './json-object.js';
 
 export const OS_SNAPSHOT_MAX_BYTES = 512 * 1024;
 export const OS_HISTORY_DAYS = 7;
+/** Every snapshot is kept for this long; older ones are thinned to one per clock hour (UTC). */
+export const OS_FULL_HISTORY_MS = 3_600_000;
+/** Accepted snapshots per key per hour (the Mac mini sends 12); the next one is a 429. */
+export const OS_SNAPSHOTS_PER_HOUR = 30;
+/** A strict ISO 8601 date-time with a zone (what the sender's toISOString() gives). */
+const ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:?\d{2})$/;
 export const OS_COMMAND_TEXT_MAX = 2000;
 export const OS_COMMAND_REF_MAX = 200;
 export const OS_ACK_RESULT_MAX = 2000;
@@ -44,7 +50,8 @@ export type ParsedOsSnapshot = { ok: true; body: OsSnapshotBody; bytes: number }
 /**
  * The boundary check for `POST /spine/os/snapshot`. `raw` is the request body as received.
  * Every fault is named: over 512 KB, not JSON, not an object, an unknown or missing field,
- * host/at/boot_time not a non-empty string (≤ 200 chars), fleet/plan not an object,
+ * host/at/boot_time not a non-empty string (≤ 200 chars), at/boot_time not an ISO date-time with
+ * a zone, fleet/plan not an object,
  * todo/inflight/projects not an array of flat objects whose values are strings or finite numbers.
  */
 export function parseOsSnapshot(raw: Buffer | string): ParsedOsSnapshot {
@@ -69,6 +76,10 @@ export function parseOsSnapshot(raw: Buffer | string): ParsedOsSnapshot {
       return { ok: false, error: `${k} must be a non-empty string of at most ${STRING_FIELD_MAX} characters` };
     }
   }
+  for (const k of ['at', 'boot_time'] as const) {
+    const v = parsed[k] as string;
+    if (!ISO_DATE_TIME_RE.test(v) || Number.isNaN(Date.parse(v))) return { ok: false, error: `${k} must be an ISO date-time such as 2026-12-02T15:04:58.000Z` };
+  }
   for (const k of OBJECT_FIELDS) {
     if (!isPlainObject(parsed[k])) return { ok: false, error: `${k} must be an object` };
   }
@@ -87,16 +98,45 @@ export function parseOsSnapshot(raw: Buffer | string): ParsedOsSnapshot {
   return { ok: true, body: parsed as unknown as OsSnapshotBody, bytes };
 }
 
-/** Store a validated snapshot and prune history older than seven days (the new row always stays). */
-export function storeOsSnapshot(db: Database.Database, body: OsSnapshotBody, bytes: number, nowIso: string): number {
-  const cutoff = new Date(Date.parse(nowIso) - OS_HISTORY_DAYS * 86_400_000).toISOString();
+/**
+ * Store a validated snapshot and prune: every snapshot of the last hour stays, older ones are thinned
+ * to the first of each clock hour (UTC), and none older than seven days is kept. The new row always stays.
+ */
+export function storeOsSnapshot(
+  db: Database.Database, body: OsSnapshotBody, bytes: number, nowIso: string, postedBy: string,
+): number {
+  const now = Date.parse(nowIso);
+  const weekAgo = new Date(now - OS_HISTORY_DAYS * 86_400_000).toISOString();
+  const hourAgo = new Date(now - OS_FULL_HISTORY_MS).toISOString();
   return db.transaction(() => {
     const id = Number(db.prepare(
-      'INSERT INTO os_snapshot (host, received_at, at, boot_time, body, bytes) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(body.host, nowIso, body.at, body.boot_time, JSON.stringify(body), bytes).lastInsertRowid);
-    db.prepare('DELETE FROM os_snapshot WHERE received_at < ? AND id <> ?').run(cutoff, id);
+      'INSERT INTO os_snapshot (host, received_at, at, boot_time, body, bytes, posted_by) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(body.host, nowIso, body.at, body.boot_time, JSON.stringify(body), bytes, postedBy).lastInsertRowid);
+    db.prepare('DELETE FROM os_snapshot WHERE received_at < ? AND id <> ?').run(weekAgo, id);
+    db.prepare(`DELETE FROM os_snapshot WHERE id <> ? AND received_at < ? AND id NOT IN (
+      SELECT MIN(id) FROM os_snapshot WHERE received_at < ? GROUP BY substr(received_at, 1, 13))`).run(id, hourAgo, hourAgo);
     return id;
   })();
+}
+
+/** Snapshots this key had accepted in the hour before `nowIso` (the hourly cap). */
+export function countOsSnapshotsSince(db: Database.Database, postedBy: string, sinceIso: string): number {
+  return (db.prepare('SELECT COUNT(*) AS n FROM os_snapshot WHERE posted_by = ? AND received_at >= ?').get(postedBy, sinceIso) as { n: number }).n;
+}
+
+/**
+ * Record one authenticated post to /spine/os/snapshot (accepted, refused or over the cap) as the
+ * Mac mini's last contact. A refusal also keeps its status and fault text (field names only, never
+ * values from the body).
+ */
+export function recordOsContact(db: Database.Database, nowIso: string, status: number, error: string | null): void {
+  db.prepare(`INSERT INTO os_watch_state (id, last_contact_at, last_contact_status, last_refusal_at, last_refusal_error, updated_at)
+    VALUES (1, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET last_contact_at = excluded.last_contact_at, last_contact_status = excluded.last_contact_status,
+      last_refusal_at = COALESCE(excluded.last_refusal_at, os_watch_state.last_refusal_at),
+      last_refusal_error = COALESCE(excluded.last_refusal_error, os_watch_state.last_refusal_error),
+      updated_at = excluded.updated_at`)
+    .run(nowIso, status, error === null ? null : nowIso, error === null ? null : cap(error, 300), nowIso);
 }
 
 export interface OsSnapshotRow {
