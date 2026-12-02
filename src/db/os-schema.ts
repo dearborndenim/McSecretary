@@ -32,6 +32,15 @@ export function initializeOsSchema(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_os_commands_unacked ON os_commands(acked_at, id);
 
+    -- Which connector sign-in queued a command (src/os/tools.ts), for its hourly and daily caps.
+    -- Kept apart from os_commands so the Mac mini's GET /spine/os/commands rows do not change.
+    CREATE TABLE IF NOT EXISTS os_command_callers (
+      command_id INTEGER PRIMARY KEY REFERENCES os_commands(id),
+      caller TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_os_command_callers ON os_command_callers(caller, created_at);
+
     -- One row (id = 1). silent_notice_at set = a "silent" notice is open; it is cleared when
     -- the "back" notice is posted. silent_last_received_at / silent_boot_time are the latest
     -- snapshot's received_at and boot_time when the silence was reported.

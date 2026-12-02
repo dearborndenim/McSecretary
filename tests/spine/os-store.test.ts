@@ -124,7 +124,7 @@ describe('initializeOsSchema', () => {
     initializeOsSchema(db);
     initializeSchema(db);
     expect(dump()).toEqual(before);
-    expect(before.tables).toEqual([{ name: 'os_commands' }, { name: 'os_oauth_tokens' }, { name: 'os_snapshot' }, { name: 'os_watch_state' }]);
+    expect(before.tables).toEqual([{ name: 'os_command_callers' }, { name: 'os_commands' }, { name: 'os_oauth_tokens' }, { name: 'os_snapshot' }, { name: 'os_watch_state' }]);
     db.close();
   });
 });
