@@ -38,8 +38,10 @@ export const TOKEN_FAIL_WINDOW_MS = 15 * 60 * 1000;
 export const AUDIT_ACTOR = 'os-connector';
 /** The admin_audit action of a wrong password; the global cap counts these rows. */
 export const AUDIT_WRONG_PASSWORD = 'signin_wrong_password';
-/** The client secret is 32 random bytes in base64url (43 characters); anything much shorter is refused as unset. */
-export const MIN_CLIENT_SECRET_CHARS = 32;
+/** The client secret is 32 random bytes in base64url (43 characters); anything shorter is refused as unset. */
+export const MIN_CLIENT_SECRET_CHARS = 43;
+/** The client id must be random too (it gates the sign-in page): anything shorter is refused as unset. */
+export const MIN_CLIENT_ID_CHARS = 24;
 const STATE_MAX = 1024;
 
 export type RandomBytes = (n: number) => Buffer;
@@ -70,7 +72,8 @@ export function oauthConfigFromEnv(env: Record<string, string | undefined>): OAu
   const clientSecret = env.OS_CONNECTOR_CLIENT_SECRET ?? '';
   const password = env.STAFF_UI_PASSWORD ?? '';
   const hmacKey = env.SPINE_ADMIN_TOKEN ?? '';
-  if (!issuer || !clientId || clientId !== clientId.trim() || clientSecret.length < MIN_CLIENT_SECRET_CHARS || !password || !hmacKey) {
+  if (!issuer || clientId.length < MIN_CLIENT_ID_CHARS || clientId !== clientId.trim() || clientSecret.length < MIN_CLIENT_SECRET_CHARS
+    || !password || !hmacKey) {
     return null;
   }
   return { issuer, mcpUrl: `${issuer}${MCP_PATH}`, clientId, clientSecret, password, hmacKey };
@@ -196,10 +199,15 @@ function single(p: URLSearchParams, key: string): string | null | typeof DUP {
 export function validateAuthorizeRequest(cfg: OAuthConfig, p: URLSearchParams): AuthorizeCheck {
   const clientId = single(p, 'client_id');
   const redirectUri = single(p, 'redirect_uri');
-  if (typeof clientId !== 'string' || !safeEqual(clientId, cfg.clientId)) return { ok: false, kind: 'page' };
-  if (redirectUri !== CLAUDE_CALLBACK) return { ok: false, kind: 'page' };
   const stateRaw = single(p, 'state');
-  if (stateRaw === DUP || (stateRaw !== null && stateRaw.length > STATE_MAX)) return { ok: false, kind: 'page' };
+  // Every page check is computed, then one answer: a wrong client id costs the same work and gets
+  // the same page as a wrong redirect or an unusable state, so probing tells nothing about the id.
+  const idOk = safeEqual(typeof clientId === 'string' ? clientId : '', cfg.clientId);
+  const redirectOk = safeEqual(typeof redirectUri === 'string' ? redirectUri : '', CLAUDE_CALLBACK);
+  const stateOk = stateRaw !== DUP && (stateRaw === null || stateRaw.length <= STATE_MAX);
+  if (!idOk || !redirectOk || !stateOk || typeof clientId !== 'string' || typeof redirectUri !== 'string') {
+    return { ok: false, kind: 'page' };
+  }
   const state = stateRaw === '' ? null : stateRaw;
   const fail = (error: 'invalid_request' | 'unsupported_response_type'): AuthorizeCheck =>
     ({ ok: false, kind: 'redirect', error, state });
@@ -286,16 +294,25 @@ export function revokeFamily(db: Database.Database, familyId: string, nowMs: num
 }
 
 /**
- * Drop rows expired more than 7 days ago. A family's code row is its sign-in
- * record (time and IP), so it is kept while the family is live.
+ * Drop whole families only, and only once a family has ended (90 days after
+ * sign-in) or been revoked, more than 7 days ago. No row of a live family is
+ * ever pruned: its rotated refresh rows are the tripwire that revokes the
+ * family when an old refresh token is replayed.
  */
 function prune(db: Database.Database, nowMs: number): void {
-  db.prepare(`DELETE FROM os_oauth_tokens WHERE expires_at < ?
-    AND NOT (kind = 'code' AND revoked_at IS NULL AND family_expires_at > ?)`).run(iso(nowMs - PRUNE_AFTER_MS), iso(nowMs));
+  const cutoff = iso(nowMs - PRUNE_AFTER_MS);
+  db.prepare(`DELETE FROM os_oauth_tokens WHERE family_id IN (
+      SELECT family_id FROM os_oauth_tokens GROUP BY family_id
+      HAVING MAX(family_expires_at) < ?
+        OR (SUM(revoked_at IS NULL) = 0 AND MAX(revoked_at) < ?))`).run(cutoff, cutoff);
 }
 
-/** End every family signed in with other secrets (a changed password or admin token). */
-function revokeStaleFamilies(db: Database.Database, tag: string, nowMs: number): void {
+/**
+ * End, permanently, every family signed in with other secrets (a changed
+ * password or admin token): revoked_at is set, so changing the secret back
+ * never revives one. Run at startup (createOsOAuth) and at each sign-in.
+ */
+export function revokeStaleFamilies(db: Database.Database, tag: string, nowMs: number): void {
   db.prepare('UPDATE os_oauth_tokens SET revoked_at = ? WHERE revoked_at IS NULL AND secret_tag != ?').run(iso(nowMs), tag);
 }
 

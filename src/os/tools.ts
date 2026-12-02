@@ -319,8 +319,9 @@ export function writeOsTick(db: Database.Database, args: unknown, nowIso: string
 export function writeOsFact(db: Database.Database, args: unknown, nowIso: string, caller: string): OsToolResult {
   const a = argsObject(args, ['text']);
   if (!a) return errorResult('os_fact takes exactly text');
-  const text = typeof a.text === 'string' ? a.text.trim() : '';
-  if (text.length === 0 || text.length > OS_FACT_MAX) return errorResult(`text must be 1 to ${OS_FACT_MAX} characters after trimming`);
+  // Cleaned like every read value (no line breaks, control or format characters), then the length rule.
+  const text = typeof a.text === 'string' ? a.text.replace(STRIP_RE, '').trim() : '';
+  if (text.length === 0 || text.length > OS_FACT_MAX) return errorResult(`text must be 1 to ${OS_FACT_MAX} characters after cleaning and trimming`);
   return queueCommand(db, 'fact', '', text, nowIso, caller);
 }
 

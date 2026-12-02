@@ -125,6 +125,26 @@ describe('staff admin UI', () => {
       .toEqual([{ actor: 'staff-ui', action: 'set_grants', target: 'kristina' }]);
   });
 
+  it('Sign Claude out (POST /staff/connector/revoke) needs the owner session and its CSRF token', async () => {
+    await start();
+    db.prepare(`INSERT INTO os_oauth_tokens (family_id, kind, token_hash, client_id, resource, secret_tag, created_at, expires_at, family_expires_at)
+      VALUES ('fam', 'refresh', 'h1', 'c', 'r', 't', ?, '2099-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`).run(clock.now);
+    const live = () => (db.prepare('SELECT COUNT(*) AS n FROM os_oauth_tokens WHERE revoked_at IS NULL').get() as { n: number }).n;
+    const revoke = (cookie: string | null, csrf: string | null) => fetch(`${base}/staff/connector/revoke`, {
+      method: 'POST', redirect: 'manual', headers: { ...FORM, ...(cookie ? { cookie } : {}) }, body: csrf === null ? '' : `csrf=${encodeURIComponent(csrf)}`,
+    });
+    const { cookie, csrf } = await session();
+    expect((await revoke(null, csrf)).status).toBe(401);
+    expect((await revoke(cookie, null)).status).toBe(403);
+    expect((await revoke(cookie, 'forged')).status).toBe(403);
+    expect(live()).toBe(1);
+    const ok = await revoke(cookie, csrf);
+    expect(ok.status).toBe(303);
+    expect(ok.headers.get('location')).toBe('/staff');
+    expect(live()).toBe(0);
+    expect(db.prepare("SELECT action FROM admin_audit WHERE action = 'os_connector_revoke'").all()).toHaveLength(1);
+  });
+
   it('sign-out revokes the session: the same cookie is refused afterwards', async () => {
     await start();
     const { cookie, csrf } = await session();

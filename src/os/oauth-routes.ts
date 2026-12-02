@@ -29,11 +29,22 @@ import {
   AUDIT_ACTOR, AUDIT_WRONG_PASSWORD, AUTHORIZATION_SERVER_PATH, AUTHORIZE_PATH, GLOBAL_FAIL_MAX, PROTECTED_RESOURCE_MCP_PATH,
   PROTECTED_RESOURCE_PATH, TOKEN_PATH, authenticateClient, authorizationServerMetadata, bearerChallenge, codeRedirect,
   createFailureCounter, errorRedirect, exchangeCode, issueCode, listSignIns, oauthConfigFromEnv, protectedResourceMetadata,
-  recentPasswordFailures, refreshGrant, revokeAllSignIns, signAuthorizeForm, validateAuthorizeRequest, verifyAccessToken,
+  recentPasswordFailures, refreshGrant, revokeAllSignIns, revokeStaleFamilies, secretTag, signAuthorizeForm, validateAuthorizeRequest, verifyAccessToken,
   verifyAuthorizeForm, type AuthorizeRequest, type FailureCounter, type OAuthConfig, type RandomBytes, type SignIn,
 } from './oauth.js';
 
 export const OAUTH_MAX_BODY_BYTES = 8 * 1024;
+/** A sign-in or token body must arrive within this long, else 408 and the socket is closed. */
+export const OAUTH_BODY_TIMEOUT_MS = 10_000;
+
+class BodyTimeout extends Error {}
+
+/** readBodyBytes with the size limit and a time limit. */
+function readBodyWithin(req: http.IncomingMessage, maxBytes: number, ms: number): Promise<Buffer> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new BodyTimeout('Body too slow')), ms); });
+  return Promise.race([readBodyBytes(req, maxBytes), timeout]).finally(() => clearTimeout(timer));
+}
 
 export interface OsOAuthDeps {
   db: Database.Database;
@@ -46,6 +57,8 @@ export interface OsOAuthDeps {
   random?: RandomBytes;
   /** Token endpoint failures per IP; defaults to 10 per 15 min. */
   tokenFailures?: FailureCounter;
+  /** Defaults to OAUTH_BODY_TIMEOUT_MS. */
+  bodyTimeoutMs?: number;
 }
 
 export type BearerCheck =
@@ -85,6 +98,12 @@ function sendPage(res: http.ServerResponse, status: number, body: Safe, headers:
 function redirectTo(res: http.ServerResponse, location: string): void {
   res.writeHead(302, { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
   res.end();
+}
+
+function tooSlow(res: http.ServerResponse, req: http.IncomingMessage, jsonBody: boolean): void {
+  res.writeHead(408, { ...(jsonBody ? JSON_HEADERS : PAGE_HEADERS), Connection: 'close' });
+  res.end(jsonBody ? JSON.stringify({ error: 'invalid_request', error_description: 'Body too slow' }) : page(html`<h1>Too slow</h1>`),
+    () => req.destroy());
 }
 
 function tooLarge(res: http.ServerResponse, req: http.IncomingMessage, jsonBody: boolean): void {
@@ -135,10 +154,15 @@ function hasDuplicate(p: URLSearchParams): boolean {
 export function createOsOAuth(deps: OsOAuthDeps) {
   const random: RandomBytes = deps.random ?? ((n) => crypto.randomBytes(n));
   const tokenFailures = deps.tokenFailures ?? createFailureCounter();
-  /** Sign-ins past the limiters whose password is not checked yet: they count toward the global cap. */
-  let pendingSignIns = 0;
+  const bodyTimeoutMs = deps.bodyTimeoutMs ?? OAUTH_BODY_TIMEOUT_MS;
 
   const nowMs = (): number => Date.parse(deps.now());
+  {
+    // At startup: a family signed in under another password or admin token ends for good, so
+    // changing a secret and changing it back while nothing was presented revives nothing.
+    const cfg = oauthConfigFromEnv(deps.env);
+    if (cfg) revokeStaleFamilies(deps.db, secretTag(cfg), nowMs());
+  }
   const audit = (action: string, detail: Record<string, unknown>, at: number) =>
     recordAdminAudit(deps.db, { actor: AUDIT_ACTOR, action, target: null, detail }, new Date(at).toISOString());
 
@@ -216,63 +240,50 @@ export function createOsOAuth(deps: OsOAuthDeps) {
   async function authorizePost(cfg: OAuthConfig, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const now = nowMs();
     const ip = clientIp(req);
+    const paused = () => sendPage(res, 429, html`<h1>Sign-in is paused</h1><p>Too many wrong passwords in the last hour. Try again later.</p>`,
+      { 'Retry-After': '3600' });
     // Both limits are decided before the body is read, so the password is never looked at when refused.
-    if (recentPasswordFailures(deps.db, now) + pendingSignIns >= GLOBAL_FAIL_MAX) {
-      req.resume();
-      sendPage(res, 429, html`<h1>Sign-in is paused</h1><p>Too many wrong passwords in the last hour. Try again later.</p>`, { 'Retry-After': '3600' });
-      return;
-    }
+    if (recentPasswordFailures(deps.db, now) >= GLOBAL_FAIL_MAX) { req.resume(); paused(); return; }
     if (!deps.limiter.take(ip, now)) {
       req.resume();
       sendPage(res, 429, html`<h1>Too many attempts</h1><p>Try again in 15 minutes.</p>`, { 'Retry-After': '900' });
       return;
     }
-    pendingSignIns++;
-    let counted = true;
-    const done = () => { if (counted) { counted = false; pendingSignIns--; } };
+    // Refusals before the password check write no audit row (anyone can send them).
+    if (contentType(req) !== 'application/x-www-form-urlencoded') { req.resume(); sendPage(res, 415, BAD_LINK); return; }
+    let raw: Buffer;
     try {
-      if (contentType(req) !== 'application/x-www-form-urlencoded') {
-        req.resume();
-        audit('signin_refused', { ip, reason: 'not_a_form' }, now);
-        sendPage(res, 415, BAD_LINK);
-        return;
-      }
-      let raw: Buffer;
-      try {
-        raw = await readBodyBytes(req, OAUTH_MAX_BODY_BYTES);
-      } catch (err) {
-        if (!(err instanceof BodyTooLarge)) throw err;
-        audit('signin_refused', { ip, reason: 'body_too_large' }, now);
-        tooLarge(res, req, false);
-        return;
-      }
-      const form = new URLSearchParams(raw.toString('utf8'));
-      const v = validateAuthorizeRequest(cfg, form);
-      if (!v.ok || hasDuplicate(form)) {
-        audit('signin_refused', { ip, reason: 'bad_request' }, now);
-        if (!v.ok && v.kind === 'redirect') redirectTo(res, errorRedirect(cfg, v.error, v.state));
-        else sendPage(res, 400, BAD_LINK);
-        return;
-      }
-      if (!verifyAuthorizeForm(cfg, v.request, form.get('form_token'), now)) {
-        audit('signin_refused', { ip, reason: 'form_expired' }, now);
-        sendPage(res, 400, html`<h1>This sign-in page expired</h1>
-<p>Nothing was signed in. Go back to claude.ai and press Connect again.</p>`);
-        return;
-      }
-      if (!passwordMatches(form.get('password') ?? '', cfg.password)) {
-        audit(AUDIT_WRONG_PASSWORD, { ip }, now);
-        done();
-        sendPage(res, 401, passwordPage(cfg, v.request, now, 'Wrong password.'));
-        return;
-      }
-      deps.limiter.succeed(ip);
-      const code = issueCode(deps.db, cfg, v.request, ip, now, random);
-      audit('signin_ok', { ip }, now);
-      redirectTo(res, codeRedirect(cfg, code, v.request.state));
-    } finally {
-      done();
+      raw = await readBodyWithin(req, OAUTH_MAX_BODY_BYTES, bodyTimeoutMs);
+    } catch (err) {
+      if (err instanceof BodyTooLarge) { tooLarge(res, req, false); return; }
+      if (err instanceof BodyTimeout) { tooSlow(res, req, false); return; }
+      throw err;
     }
+    const form = new URLSearchParams(raw.toString('utf8'));
+    const v = validateAuthorizeRequest(cfg, form);
+    if (!v.ok || hasDuplicate(form)) {
+      if (!v.ok && v.kind === 'redirect') redirectTo(res, errorRedirect(cfg, v.error, v.state));
+      else sendPage(res, 400, BAD_LINK);
+      return;
+    }
+    if (!verifyAuthorizeForm(cfg, v.request, form.get('form_token'), now)) {
+      sendPage(res, 400, html`<h1>This sign-in page expired</h1>
+<p>Nothing was signed in. Go back to claude.ai and press Connect again.</p>`);
+      return;
+    }
+    // The global cap again, with a fresh clock, immediately before the password. No await from here
+    // to the audit insert, so concurrent sign-ins cannot pass 20 wrong passwords an hour.
+    const at = nowMs();
+    if (recentPasswordFailures(deps.db, at) >= GLOBAL_FAIL_MAX) { paused(); return; }
+    if (!passwordMatches(form.get('password') ?? '', cfg.password)) {
+      audit(AUDIT_WRONG_PASSWORD, { ip }, at);
+      sendPage(res, 401, passwordPage(cfg, v.request, at, 'Wrong password.'));
+      return;
+    }
+    deps.limiter.succeed(ip);
+    const code = issueCode(deps.db, cfg, v.request, ip, at, random);
+    audit('signin_ok', { ip }, at);
+    redirectTo(res, codeRedirect(cfg, code, v.request.state));
   }
 
   /**
@@ -290,11 +301,11 @@ export function createOsOAuth(deps: OsOAuthDeps) {
     if (contentType(req) !== 'application/x-www-form-urlencoded') { req.resume(); send(400, 'invalid_request'); return; }
     let raw: Buffer;
     try {
-      raw = await readBodyBytes(req, OAUTH_MAX_BODY_BYTES);
+      raw = await readBodyWithin(req, OAUTH_MAX_BODY_BYTES, bodyTimeoutMs);
     } catch (err) {
-      if (!(err instanceof BodyTooLarge)) throw err;
-      tooLarge(res, req, true);
-      return;
+      if (err instanceof BodyTooLarge) { tooLarge(res, req, true); return; }
+      if (err instanceof BodyTimeout) { tooSlow(res, req, true); return; }
+      throw err;
     }
     const p = new URLSearchParams(raw.toString('utf8'));
     if (hasDuplicate(p)) { send(400, 'invalid_request'); return; }

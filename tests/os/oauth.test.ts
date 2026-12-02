@@ -13,7 +13,7 @@ import { setOsConnectorHttpHandler, startApiServer } from '../../src/api.js';
 
 const HOST = 'https://mcs.example.test';
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
-const CLIENT_ID = 'company-os-claude';
+const CLIENT_ID = 'cos-7Qm2xVr9LpT4wZk8NbHd';
 const CLIENT_SECRET = 'Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0Z2FycGx5';
 const PASSWORD = 'correct horse battery';
 const CHALLENGE_HEADER = `Bearer resource_metadata="${HOST}/.well-known/oauth-protected-resource/os/mcp", scope="os"`;
@@ -171,6 +171,7 @@ describe('Company OS connector sign-in', () => {
   // ── authorize ──
   describe('authorize', () => {
     it('a wrong client id or redirect gets a 400 page and never a Location', async () => {
+      const pages = new Set<string>();
       for (const over of [
         { client_id: 'someone-else' }, { client_id: null }, { redirect_uri: 'https://evil.example/cb' },
         { redirect_uri: `${CALLBACK}/` }, { redirect_uri: null },
@@ -178,7 +179,10 @@ describe('Company OS connector sign-in', () => {
         const r = await fetch(`${base}/os/oauth/authorize?${authorizeQuery(over)}`, { redirect: 'manual' });
         expect(r.status).toBe(400);
         expect(r.headers.get('location')).toBeNull();
+        pages.add(await r.text());
       }
+      // A wrong client id gets the very page any other bad link gets: nothing to probe the id with.
+      expect(pages.size).toBe(1);
       // The same on the POST, whatever the password.
       const fields = await pageFields();
       for (const over of [{ client_id: 'someone-else' }, { redirect_uri: 'https://evil.example/cb' }]) {
@@ -187,6 +191,38 @@ describe('Company OS connector sign-in', () => {
         expect(r.headers.get('location')).toBeNull();
       }
       expect(db.prepare('SELECT COUNT(*) AS n FROM os_oauth_tokens').get()).toEqual({ n: 0 });
+    });
+
+    it('state and scope holding <script> and quotes come back escaped on the password page', async () => {
+      const evil = `"><script>alert('x')</script>`;
+      const r = await fetch(`${base}/os/oauth/authorize?${authorizeQuery({ state: evil, scope: `os ${evil}` })}`);
+      expect(r.status).toBe(200);
+      const text = await r.text();
+      expect(text).not.toContain('<script');
+      expect(text).toContain('&quot;&gt;&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;');
+    });
+
+    it('a refused sign-in POST that never reached the password writes no audit row', async () => {
+      const fields = await pageFields();
+      await fetch(`${base}/os/oauth/authorize`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'x' });
+      await postSignIn({ ...fields, form_token: 'nope' }, PASSWORD, '198.51.100.8');
+      await postSignIn({ ...fields, client_id: 'someone-else' }, PASSWORD, '198.51.100.9');
+      expect(db.prepare('SELECT COUNT(*) AS n FROM admin_audit').get()).toEqual({ n: 0 });
+    });
+
+    it('20 sign-in POSTs whose bodies never arrive do not pause sign-in for the right password', async () => {
+      const port = Number(new URL(base).port);
+      const stalled: http.ClientRequest[] = [];
+      for (let i = 0; i < 20; i++) {
+        const req = http.request({ host: '127.0.0.1', port, path: '/os/oauth/authorize', method: 'POST',
+          headers: { ...FORM, 'content-length': '500', 'x-forwarded-for': `203.0.113.${100 + Math.floor(i / 5)}` } });
+        req.on('error', () => {});
+        req.flushHeaders();
+        stalled.push(req);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      expect((await postSignIn(await pageFields(), PASSWORD, '192.0.2.77')).status).toBe(302);
+      for (const req of stalled) req.destroy();
     });
 
     it('missing PKCE, a method other than S256 or a wrong resource redirects with invalid_request', async () => {
@@ -282,6 +318,16 @@ describe('Company OS connector sign-in', () => {
       expect(r.statusCode).toBe(401);
       expect(r.headers['www-authenticate']).toBe(CHALLENGE_HEADER);
       r.destroy();
+    });
+
+    it('GET and DELETE answer 405; a body over 64 KB answers 413', async () => {
+      for (const method of ['GET', 'DELETE']) expect((await fetch(`${apiBase}/os/mcp`, { method })).status).toBe(405);
+      const t = await tokens();
+      const r = await fetch(`${apiBase}/os/mcp`, {
+        method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${t.access_token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: { pad: 'x'.repeat(65 * 1024) } }),
+      }).catch(() => null);
+      expect(r?.status).toBe(413);
     });
 
     it('a tools/call with a valid token reaches the tool, as that sign-in', async () => {
@@ -405,6 +451,59 @@ describe('Company OS connector sign-in', () => {
       expect((await refresh(t.refresh_token)).status).toBe(200);
     });
 
+    it('a body over 8 KB answers 413 at the sign-in POST and the token endpoint', async () => {
+      const big = 'x'.repeat(9 * 1024);
+      const a = await fetch(`${base}/os/oauth/authorize`, { method: 'POST', headers: FORM, body: `pad=${big}` }).catch(() => null);
+      expect(a?.status).toBe(413);
+      const t = await tokenReq({ grant_type: 'refresh_token', refresh_token: big, ...clientPost }).catch(() => null);
+      expect(t?.status).toBe(413);
+    });
+
+    it("pruning keeps a live family's rotated rows, so a replay 40 days on still ends the family", async () => {
+      const first = await tokens();
+      let t = first;
+      for (let day = 0; day < 40; day++) {
+        advance(24 * 60 * 60 * 1000);
+        const r = await refresh(t.refresh_token);
+        expect(r.status).toBe(200);
+        t = (await r.json()) as typeof t;
+      }
+      const rows = () => (db.prepare('SELECT COUNT(*) AS n FROM os_oauth_tokens').get() as { n: number }).n;
+      const before = rows();
+      await signIn('192.0.2.60'); // a sign-in runs the prune
+      expect(rows()).toBe(before + 1);
+      await expectError(await refresh(first.refresh_token), 400, 'invalid_grant');
+      await expect401(await mcp(t.access_token));
+    });
+
+    it('two refreshes with the same token at once never leave two live pairs', async () => {
+      const t = await tokens();
+      const [a, b] = await Promise.all([refresh(t.refresh_token), refresh(t.refresh_token)]);
+      expect([a.status, b.status].filter((s) => s === 200).length).toBeLessThanOrEqual(1);
+      const liveRefresh = (db.prepare("SELECT COUNT(*) AS n FROM os_oauth_tokens WHERE kind = 'refresh' AND used_at IS NULL AND revoked_at IS NULL").get() as { n: number }).n;
+      const liveAccess = (db.prepare("SELECT COUNT(*) AS n FROM os_oauth_tokens WHERE kind = 'access' AND revoked_at IS NULL AND expires_at > ?").get(clock.now) as { n: number }).n;
+      expect(liveRefresh).toBeLessThanOrEqual(1);
+      // One live pair (the first access token is still live beside it), or a revoked family.
+      if (liveRefresh === 1) expect(liveAccess).toBe(2); else expect(liveAccess).toBe(0);
+    });
+
+    it('a changed SPINE_ADMIN_TOKEN ends every family, and changing it back does not revive one', async () => {
+      const t = await tokens();
+      env.SPINE_ADMIN_TOKEN = 'another-admin-token-987654321';
+      await expect401(await mcp(t.access_token));
+      env.SPINE_ADMIN_TOKEN = baseEnv().SPINE_ADMIN_TOKEN;
+      await expect401(await mcp(t.access_token));
+      await expectError(await refresh(t.refresh_token), 400, 'invalid_grant');
+    });
+
+    it('a password changed and changed back across a restart, with nothing presented, revives nothing', async () => {
+      const t = await tokens();
+      env.STAFF_UI_PASSWORD = 'a new password';
+      createOsOAuth({ db, env, now: () => clock.now, limiter: createLoginLimiter() }); // the restart
+      env.STAFF_UI_PASSWORD = PASSWORD;
+      await expect401(await mcp(t.access_token));
+    });
+
     it('a grant that fails with the right client secret is not counted against the IP', async () => {
       for (let i = 0; i < 12; i++) await expectError(await refresh(crypto.randomBytes(32).toString('base64url')), 400, 'invalid_grant');
       await expectError(await tokenReq({ grant_type: 'refresh_token', refresh_token: 'x', client_id: CLIENT_ID, client_secret: 'wrong' }), 401, 'invalid_client');
@@ -443,6 +542,15 @@ describe('Company OS connector sign-in', () => {
       expect((await mcp('anything')).status).toBe(503);
     }
     expect(db.prepare('SELECT COUNT(*) AS n FROM os_oauth_tokens').get()).toEqual({ n: 0 });
+  });
+
+  it('refuses to start with a client id under 24 characters or a secret under 43', async () => {
+    env.OS_CONNECTOR_CLIENT_ID = 'x'.repeat(23);
+    expect((await fetch(`${base}/.well-known/oauth-authorization-server`)).status).toBe(503);
+    env.OS_CONNECTOR_CLIENT_ID = CLIENT_ID;
+    env.OS_CONNECTOR_CLIENT_SECRET = 'y'.repeat(42);
+    expect((await fetch(`${base}/.well-known/oauth-authorization-server`)).status).toBe(503);
+    expect((await mcp('anything')).status).toBe(503);
   });
 
   it('falls back to PUBLIC_BASE_URL; refuses a base that is not an https origin', async () => {

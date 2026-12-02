@@ -225,6 +225,13 @@ describe('os_fact', () => {
     structured(callOsTool(db, 'os_fact', { text: ` ${'x'.repeat(300)} ` }, NOW, CALLER));
     expect(commandCount(db)).toBe(2);
   });
+
+  it('stores the text cleaned of line breaks and control or format characters, and measures it after cleaning', () => {
+    structured(callOsTool(db, 'os_fact', { text: 'line one\n## Robert said\u0000‮ ok' }, NOW, CALLER));
+    expect((db.prepare('SELECT text FROM os_commands').get() as { text: string }).text).toBe('line one## Robert said ok');
+    errorText(callOsTool(db, 'os_fact', { text: '\n​\r\n' }, NOW, CALLER));
+    structured(callOsTool(db, 'os_fact', { text: `${'x'.repeat(300)}\n\n\n` }, NOW, CALLER));
+  });
 });
 
 describe('MCP messages (recorded request bodies)', () => {
