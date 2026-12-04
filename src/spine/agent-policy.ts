@@ -35,6 +35,11 @@ export interface AgentPolicyEntry {
    * mini's Company OS report-in). Like inbox_sweep_log, only an entry can grant it.
    */
   os_snapshot: boolean;
+  /**
+   * GET /spine/hands/<hand>/<path> for exactly these `"<hand>:<path>"` items (the path and its children), when
+   * hands_proxy is false. `<path>` sits under /api/integration/, so the built-in feedback read is never granted here.
+   */
+  hands_read: string[];
   rate: { events_per_hour: number | null; proposals_per_hour: number | null; files_per_hour: number | null } | null;
 }
 export type AgentPolicy = Map<string, AgentPolicyEntry>;
@@ -50,11 +55,14 @@ export type AgentPolicy = Map<string, AgentPolicyEntry>;
 export const RESTRICTED_PREFIXES = ['grok-', 'cs-agent-alerts', 'os-snapshot', 'runner', 'payroll-desk'];
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
-const ENTRY_FIELDS = ['propose', 'events', 'hands_proxy', 'outcomes', 'brands', 'runs', 'files', 'inbox_sweep_log', 'admin_read', 'os_snapshot', 'rate'];
+const ENTRY_FIELDS = ['propose', 'events', 'hands_proxy', 'outcomes', 'brands', 'runs', 'files', 'inbox_sweep_log', 'admin_read', 'os_snapshot', 'hands_read', 'rate'];
 const PROPOSE_FIELDS = ['hands', 'action_types'];
 const EVENTS_FIELDS = ['post_types', 'drain_types', 'source_hand'];
 const RATE_FIELDS = ['events_per_hour', 'proposals_per_hour', 'files_per_hour'];
 const ITEM_MAX = 128;
+const HANDS_READ_MAX = 20;
+const HAND_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const HANDS_READ_PATH_RE = /^\/api\/integration\/[A-Za-z0-9\/_.-]+$/;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -82,6 +90,32 @@ function parseFlag(agent: string, name: string, v: unknown): boolean {
   if (v === undefined) return false;
   if (typeof v !== 'boolean') throw new Error(`AGENT_POLICY ${agent}: ${name} must be a boolean`);
   return v;
+}
+
+/** `"<hand>:<path>"` items; anything not exactly a hand name and a plain /api/integration/ path refuses to load. */
+function parseHandsRead(agent: string, v: unknown): string[] {
+  if (v === undefined) return [];
+  const bad = (why: string): never => { throw new Error(`AGENT_POLICY ${agent}: hands_read ${why}`); };
+  if (!Array.isArray(v)) bad('must be an array of "<hand>:<path>" strings');
+  const items = v as unknown[];
+  if (items.length > HANDS_READ_MAX) bad(`may have at most ${HANDS_READ_MAX} entries`);
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== 'string') bad('entries must be strings');
+    const s = item as string;
+    const shown = s.slice(0, 64);
+    const colon = s.indexOf(':');
+    if (colon === -1) bad(`entry ${shown} must be "<hand>:<path>"`);
+    const hand = s.slice(0, colon);
+    const p = s.slice(colon + 1);
+    if (!HAND_NAME_RE.test(hand)) bad(`entry ${shown} has a bad hand name`);
+    if (p.length > ITEM_MAX || !HANDS_READ_PATH_RE.test(p) || p.includes('..') || p.includes('//') || p.endsWith('/')) {
+      bad(`entry ${shown} needs a path under /api/integration/ of at most ${ITEM_MAX} chars of [A-Za-z0-9/_.-], with no '..', '//' or trailing '/'`);
+    }
+    if (seen.has(s)) bad(`entry ${shown} is listed twice`);
+    seen.add(s);
+  }
+  return [...(items as string[])];
 }
 
 function parseEntry(agent: string, raw: unknown): AgentPolicyEntry {
@@ -146,6 +180,7 @@ function parseEntry(agent: string, raw: unknown): AgentPolicyEntry {
     inbox_sweep_log: parseFlag(agent, 'inbox_sweep_log', raw.inbox_sweep_log),
     admin_read: parseFlag(agent, 'admin_read', raw.admin_read),
     os_snapshot: parseFlag(agent, 'os_snapshot', raw.os_snapshot),
+    hands_read: parseHandsRead(agent, raw.hands_read),
     rate,
   };
 }
@@ -180,6 +215,21 @@ export function matchesType(patterns: string[], type: string): boolean {
 
 export function mayPropose(entry: AgentPolicyEntry, hand: string, actionType: string): boolean {
   return entry.propose !== null && entry.propose.hands.includes(hand) && entry.propose.action_types.includes(actionType);
+}
+
+/**
+ * hands_proxy → every hand and path. Otherwise only a hands_read item with the same hand whose path equals `path`
+ * or is a parent of it at a '/' boundary (`/api/integration/pos` allows `/pos/123`, never `/pos-drafts`). `path`
+ * must be the path that will actually be requested (after normalisation), never raw caller text.
+ */
+export function mayReadHand(entry: AgentPolicyEntry, hand: string, path: string): boolean {
+  if (entry.hands_proxy) return true;
+  return entry.hands_read.some((item) => {
+    const colon = item.indexOf(':');
+    if (item.slice(0, colon) !== hand) return false;
+    const p = item.slice(colon + 1);
+    return path === p || path.startsWith(`${p}/`);
+  });
 }
 
 /**
