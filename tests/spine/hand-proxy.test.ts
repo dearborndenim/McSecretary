@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { initializeSchema } from '../../src/db/schema.js';
 import { createSpineRouter, type SpineRouterDeps } from '../../src/spine/api-routes.js';
+import { parseAgentPolicy } from '../../src/spine/agent-policy.js';
 
 const KEY = 'k'.repeat(24);
 function fakeReq(method: string, url: string, auth?: string) {
@@ -254,5 +255,94 @@ describe('GET /spine/hands/:hand/*', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe('GET /spine/hands with a hands_read grant', () => {
+  const RUNNER = 'r'.repeat(24);
+  const WIDE = 'w'.repeat(24);
+  const OPEN = 'o'.repeat(24);
+  const NONE = 'n'.repeat(24);
+  const ENV = {
+    QUICKBOOKS_SYNC_URL: 'https://qb.example/base', QUICKBOOKS_SYNC_KEY: 'qbk',
+    KANBAN_PURCHASER_URL: 'https://kb.example', KANBAN_PURCHASER_KEY: 'kbk',
+    CONTENT_ENGINE_URL: 'https://ce.example', CONTENT_ENGINE_KEY: 'cek',
+  };
+  let db: Database.Database;
+  let fetchMock: ReturnType<typeof vi.fn>;
+  let handle: ReturnType<typeof createSpineRouter>;
+  beforeEach(() => {
+    db = new Database(':memory:'); initializeSchema(db);
+    fetchMock = vi.fn(async () => new Response('{"ok":1}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const agentKeys = new Map([[RUNNER, 'runner'], [WIDE, 'wide'], [OPEN, 'finance'], [NONE, 'grok-task']]);
+    handle = createSpineRouter({
+      db, now: () => '2026-12-04T12:00:00.000Z', agentKeys,
+      brandsDir: path.join(process.cwd(), 'config', 'brands'),
+      file: async () => ({ id: 1, routed: 'card' }),
+      handFetch: fetchMock as unknown as SpineRouterDeps['handFetch'],
+      env: ENV,
+      agentPolicy: parseAgentPolicy(JSON.stringify({
+        runner: { runs: true, hands_read: ['quickbooks-sync:/api/integration/plan/directive', 'kanban-purchaser:/api/integration/pos'] },
+        wide: { hands_proxy: true },
+        'grok-task': { runs: true },
+      }), agentKeys.values()),
+    });
+  });
+  afterEach(() => db.close());
+  const get = async (key: string, url: string, method = 'GET') => {
+    const { res, out } = fakeRes();
+    await handle(fakeReq(method, url, `Bearer ${key}`), res);
+    return { status: out.status, body: out.body ? JSON.parse(out.body) as unknown : null };
+  };
+
+  it('reads a listed path (and a child) with the hand bearer and the query string', async () => {
+    expect((await get(RUNNER, '/spine/hands/quickbooks-sync/api/integration/plan/directive?role=coo&brand=dearborn-denim')).status).toBe(200);
+    const [url, init] = fetchMock.mock.calls[0]! as unknown as [string, RequestInit];
+    expect(url).toBe('https://qb.example/base/api/integration/plan/directive?role=coo');
+    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer qbk');
+    expect((await get(RUNNER, '/spine/hands/kanban-purchaser/api/integration/pos/123?brand=dearborn-denim')).status).toBe(200);
+    expect((fetchMock.mock.calls[1]! as unknown as [string])[0]).toBe('https://kb.example/api/integration/pos/123');
+  });
+
+  it('refuses every other path, hand and trick with the policy 403, never calling out', async () => {
+    for (const p of [
+      '/spine/hands/kanban-purchaser/api/integration/pos-drafts',
+      '/spine/hands/kanban-purchaser/api/integration/vendors',
+      '/spine/hands/quickbooks-sync/api/integration/pos',
+      '/spine/hands/content-engine/api/integration/pos',
+      '/spine/hands/kanban-purchaser/api/integration/pos/../vendors',
+      '/spine/hands/kanban-purchaser/api/integration/pos/%2e%2e/vendors',
+      '/spine/hands/kanban-purchaser/api/integration/pos%2f..%2fvendors',
+      '/spine/hands/kanban-purchaser/api/integration%2fpos',
+      '/spine/hands/kanban-purchaser//api/integration/pos',
+      '/spine/hands/kanban-purchaser/api/integration//pos',
+      '/spine/hands/kanban-purchaser/api/integration/pos\\..\\vendors',
+      '/spine/hands/kanban-purchaser/api/integration/./vendors',
+      '/spine/hands/feedback/runner/some-prompt',
+      '/spine/hands/kanban-purchaser',
+    ]) {
+      const hand = p.split('/')[3]!;
+      expect(await get(RUNNER, `${p}?brand=dearborn-denim`), p)
+        .toEqual({ status: 403, body: { error: `policy: runner may not read hand ${hand}` } });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the 405 for a non-GET on a listed path', async () => {
+    expect((await get(RUNNER, '/spine/hands/kanban-purchaser/api/integration/pos?brand=dearborn-denim', 'POST')).status).toBe(405);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('leaves hands_proxy, no-entry and no-grant keys exactly as before', async () => {
+    for (const key of [WIDE, OPEN]) {
+      expect((await get(key, '/spine/hands/kanban-purchaser/api/integration/vendors?brand=dearborn-denim')).status).toBe(200);
+      expect((await get(key, '/spine/hands/kanban-purchaser/api/integration/pos/../vendors?brand=dearborn-denim')).status).toBe(200);
+      expect((await get(key, '/spine/hands/content-engine/api/x%2fy?brand=dearborn-denim')).status).toBe(400);
+    }
+    expect(await get(NONE, '/spine/hands/kanban-purchaser/api/integration/pos?brand=dearborn-denim'))
+      .toEqual({ status: 403, body: { error: 'policy: grok-task may not read hands' } });
+    expect(await get(NONE, '/spine/hands/kanban-purchaser/api/integration/pos?brand=dearborn-denim', 'POST'))
+      .toEqual({ status: 403, body: { error: 'policy: grok-task may not read hands' } });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 });

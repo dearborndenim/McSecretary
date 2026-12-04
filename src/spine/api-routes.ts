@@ -1,7 +1,7 @@
 import type http from 'node:http';
 import type Database from 'better-sqlite3';
 import { agentForBearer } from './agent-keys.js';
-import { matchesType, mayPropose, sourceHandAllowed, type AgentPolicy, type AgentPolicyEntry } from './agent-policy.js';
+import { matchesType, mayPropose, mayReadHand, sourceHandAllowed, type AgentPolicy, type AgentPolicyEntry } from './agent-policy.js';
 import { forwardBrandKey, isBrandActive, listBrandIds, loadBrandConfig, publicBrandEntry, resolveHand } from './brand-config.js';
 import { resolveHandUrl } from './executor.js';
 import { validateEmailPayload } from './email-hand.js';
@@ -754,19 +754,31 @@ export function createSpineRouter(deps: SpineRouterDeps) {
 
       // Read-only proxy so an agent can read a hand's data without holding the hand's bearer.
       if (pathname.startsWith('/spine/hands/')) {
-        if (policy && !policy.hands_proxy) return refuse(res, agent, 'read', 'hands');
+        // An entry without hands_proxy reads only its hands_read list (agent-policy.ts mayReadHand); none at all → refused as before.
+        const narrow = policy !== null && !policy.hands_proxy;
+        if (narrow && policy.hands_read.length === 0) return refuse(res, agent, 'read', 'hands');
         if (req.method !== 'GET') { json(res, 405, { error: 'Only GET is proxied' }); return true; }
         const rest = pathname.slice('/spine/hands/'.length);
         const slash = rest.indexOf('/');
         const hand = slash === -1 ? rest : rest.slice(0, slash);
         const handPath = slash === -1 ? '/' : rest.slice(slash);
+        if (narrow) {
+          // No encoding or traversal trick is ever matched: refuse it outright, before any brand or hand is read.
+          if (/\.\.|\/\/|\\|%/.test(rest)) return refuse(res, agent, 'read', `hand ${hand}`);
+          if (!policy.hands_read.some((item) => item.slice(0, item.indexOf(':')) === hand)) return refuse(res, agent, 'read', `hand ${hand}`);
+          // The built-in feedback read is never granted by hands_read (its paths are not under /api/integration/).
+          // A brand that registers its own `feedback` hand gets the ordinary path check below.
+        }
         const brandId = params.get('brand') ?? '';
         params.delete('brand');
         if (!BRAND_ID_RE.test(brandId)) { json(res, 400, { error: 'brand= is required' }); return true; }
         if (hand === FEEDBACK_HAND) {
           let builtIn = false;
           try { builtIn = !Object.hasOwn(loadBrandConfig(deps.brandsDir, brandId).hands, FEEDBACK_HAND); } catch { /* unknown brand: 404 below */ }
-          if (builtIn) return readFeedbackRoute(res, deps, agent, brandId, handPath);
+          if (builtIn) {
+            if (narrow) return refuse(res, agent, 'read', `hand ${hand}`);
+            return readFeedbackRoute(res, deps, agent, brandId, handPath);
+          }
         }
         let target: { url: string; bearer: string };
         try {
@@ -784,6 +796,12 @@ export function createSpineRouter(deps: SpineRouterDeps) {
         }
         const resolved = resolveHandUrl(target.url, handPath);
         if (!resolved.ok) { json(res, 400, { error: resolved.error }); return true; }
+        if (narrow) {
+          // Match the path that will actually be requested: the resolved URL's pathname, relative to the hand's base.
+          const basePath = new URL(target.url).pathname.replace(/\/*$/, '');
+          const upstreamPath = new URL(resolved.href).pathname.slice(basePath.length);
+          if (!mayReadHand(policy, hand, upstreamPath)) return refuse(res, agent, 'read', `hand ${hand}`);
+        }
         const qs = params.toString();
         // No signal here: deps.handFetch owns the timeout (wiring's fetchWithTimeout).
         // params.toString() re-encodes as application/x-www-form-urlencoded (space → '+', literal '+' → '%2B').

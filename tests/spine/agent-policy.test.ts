@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseAgentPolicy, matchesType, sourceHandAllowed, type AgentPolicyEntry } from '../../src/spine/agent-policy.js';
+import { parseAgentPolicy, matchesType, mayReadHand, sourceHandAllowed, type AgentPolicyEntry } from '../../src/spine/agent-policy.js';
 
 const KNOWN = ['grok-bots', 'grok-inbox', 'grok-task', 'finance'];
 
@@ -64,8 +64,46 @@ describe('parseAgentPolicy', () => {
     expect(p.get('grok-task')).toEqual({
       propose: null,
       events: { post_types: ['grok_task_*'], drain_types: [], source_hand: 'self' },
-      hands_proxy: false, outcomes: false, brands: false, runs: false, files: false, inbox_sweep_log: false, admin_read: false, os_snapshot: false, rate: null,
+      hands_proxy: false, outcomes: false, brands: false, runs: false, files: false, inbox_sweep_log: false, admin_read: false, os_snapshot: false, hands_read: [], rate: null,
     });
+  });
+});
+
+describe('hands_read', () => {
+  const READS = ['quickbooks-sync:/api/integration/plan/directive', 'kanban-purchaser:/api/integration/pos'];
+  const load = (v: unknown) => parseAgentPolicy(JSON.stringify({ runner: { runs: true, hands_read: v } }), ['runner']).get('runner')!;
+
+  it('loads a valid list', () => {
+    expect(load(READS).hands_read).toEqual(READS);
+  });
+
+  it('refuses every bad form, naming the agent and the field', () => {
+    const long = `h:/api/integration/${'a'.repeat(112)}`; // path of 129 chars
+    expect(load([long.slice(0, -1)]).hands_read).toHaveLength(1); // 128 loads
+    for (const bad of [
+      'quickbooks-sync/api/integration/x', 'h:/api/other/x', 'h:/api/integration/../x', 'h:/api/integration//x',
+      'h:/api/integration/*', 'h:/api/integration/a%2e', 'h:/api/integration/x?a=1', 'h:/api/integration/x/',
+      'h:/api/integration/', long, 'Bad_Hand:/api/integration/x', ':/api/integration/x',
+    ]) {
+      expect(() => load([bad]), bad).toThrow(/^AGENT_POLICY runner: hands_read /);
+    }
+    expect(() => load([1])).toThrow('AGENT_POLICY runner: hands_read entries must be strings');
+    expect(() => load('h:/api/integration/x')).toThrow(/hands_read must be an array/);
+    expect(() => load([READS[0], READS[0]])).toThrow(/listed twice/);
+    expect(() => load(Array.from({ length: 21 }, (_, i) => `h:/api/integration/x${i}`))).toThrow(/at most 20 entries/);
+    expect(load(Array.from({ length: 20 }, (_, i) => `h:/api/integration/x${i}`)).hands_read).toHaveLength(20);
+  });
+
+  it('mayReadHand: exact and child paths of a listed hand only', () => {
+    const e = load(READS);
+    expect(mayReadHand(e, 'kanban-purchaser', '/api/integration/pos')).toBe(true);
+    expect(mayReadHand(e, 'kanban-purchaser', '/api/integration/pos/123')).toBe(true);
+    expect(mayReadHand(e, 'kanban-purchaser', '/api/integration/pos-drafts')).toBe(false);
+    expect(mayReadHand(e, 'kanban-purchaser', '/api/integration/po')).toBe(false);
+    expect(mayReadHand(e, 'kanban-purchaser', '/api/integration/plan/directive')).toBe(false);
+    expect(mayReadHand(e, 'quickbooks-sync', '/api/integration/pos')).toBe(false);
+    expect(mayReadHand(e, 'design-module', '/api/integration/pos')).toBe(false);
+    expect(mayReadHand({ ...e, hands_proxy: true, hands_read: [] }, 'design-module', '/anything')).toBe(true);
   });
 });
 
