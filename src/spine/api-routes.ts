@@ -5,7 +5,11 @@ import { matchesType, mayPropose, sourceHandAllowed, type AgentPolicy, type Agen
 import { forwardBrandKey, isBrandActive, listBrandIds, loadBrandConfig, publicBrandEntry, resolveHand } from './brand-config.js';
 import { resolveHandUrl } from './executor.js';
 import { validateEmailPayload } from './email-hand.js';
-import { checkCsAlertProposal } from './cs-agent-alerts.js';
+import { checkCsAlertProposal, CS_ALERTS_AGENT } from './cs-agent-alerts.js';
+import { checkPayrollDeskProposal, PAYROLL_DESK_AGENT } from './payroll-desk.js';
+
+/** The in-code proposal guards this build enforces, listed by GET /spine/policy/self so a key script can check the live build. */
+export const SPINE_GUARDS = [CS_ALERTS_AGENT, PAYROLL_DESK_AGENT];
 import { CHIEF_APPROVALS_AGENT, DECISION_EVENT } from './chief-digest.js';
 import { acceptVendorRequest, parseVendorRequest, TODO_QUEUE, VENDOR_REQUEST_EVENT } from './vendor-requests.js';
 import {
@@ -426,7 +430,7 @@ export function createSpineRouter(deps: SpineRouterDeps) {
 
     try {
       if (req.method === 'GET' && pathname === '/spine/policy/self') {
-        json(res, 200, { agent, restricted: policy !== null, policy });
+        json(res, 200, { agent, restricted: policy !== null, policy, guards: SPINE_GUARDS });
         return true;
       }
 
@@ -445,6 +449,9 @@ export function createSpineRouter(deps: SpineRouterDeps) {
         // Whatever AGENT_POLICY says: the auto-run cs_agent_alert email only ever reaches @dearborndenim.com.
         const alertRule = checkCsAlertProposal(agent, parsed.body);
         if (alertRule) { json(res, 403, { error: `policy: ${alertRule}` }); return true; }
+        // Same for payroll-desk's three auto-run emails.
+        const payrollRule = checkPayrollDeskProposal(agent, parsed.body);
+        if (payrollRule) { json(res, 403, { error: `policy: ${payrollRule}` }); return true; }
         const bad = validateProposal(parsed.body)
           ?? validateBrandAndHand(deps.brandsDir, parsed.body.brand_id as string, (parsed.body.action_payload as { hand: string }).hand);
         if (bad) { json(res, 400, { error: bad }); return true; }

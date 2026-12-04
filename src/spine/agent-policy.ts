@@ -44,8 +44,10 @@ export type AgentPolicy = Map<string, AgentPolicyEntry>;
  * (the CS bot's outage alerts, src/spine/cs-agent-alerts.ts) auto-runs an email action, so it may
  * never run as an unrestricted key. `os-snapshot` and `runner` (Company OS, scripts/policy-os.sh)
  * likewise: if their entry is ever lost the boot stops rather than the key turning unrestricted.
+ * `payroll-desk` (src/spine/payroll-desk.ts, scripts/policy-payroll-desk.sh) auto-runs three email
+ * actions: a payroll-desk key with no AGENT_POLICY entry stops the boot instead of running unrestricted.
  */
-export const RESTRICTED_PREFIXES = ['grok-', 'cs-agent-alerts', 'os-snapshot', 'runner'];
+export const RESTRICTED_PREFIXES = ['grok-', 'cs-agent-alerts', 'os-snapshot', 'runner', 'payroll-desk'];
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
 const ENTRY_FIELDS = ['propose', 'events', 'hands_proxy', 'outcomes', 'brands', 'runs', 'files', 'inbox_sweep_log', 'admin_read', 'os_snapshot', 'rate'];

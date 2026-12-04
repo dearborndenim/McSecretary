@@ -1109,9 +1109,9 @@ describe('agent policy', () => {
 
   it('GET /spine/policy/self returns the caller\'s own entry', async () => {
     expect(await call('GET', '/spine/policy/self', BOTS))
-      .toEqual({ status: 200, body: { agent: 'grok-bots', restricted: true, policy: policy.get('grok-bots') } });
+      .toEqual({ status: 200, body: { agent: 'grok-bots', restricted: true, policy: policy.get('grok-bots'), guards: ['cs-agent-alerts', 'payroll-desk'] } });
     expect(await call('GET', '/spine/policy/self', KEY))
-      .toEqual({ status: 200, body: { agent: 'marketing-manager', restricted: false, policy: null } });
+      .toEqual({ status: 200, body: { agent: 'marketing-manager', restricted: false, policy: null, guards: ['cs-agent-alerts', 'payroll-desk'] } });
     expect((await call('GET', '/spine/policy/self')).status).toBe(401);
   });
 });
