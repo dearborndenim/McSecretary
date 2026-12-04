@@ -30,7 +30,10 @@ export const TODO_BUCKETS = ['today', 'week', 'sitting', 'confirm', 'later'] as 
 const TODO_COLUMNS = ['id', 'bucket', 'rank', 'do', 'why', 'kind', 'due', 'due_label', 'where', 'who_asked', 'first_seen', 'age_days', 'source', 'project'] as const;
 const INFLIGHT_COLUMNS = ['id', 'what', 'who', 'started', 'state', 'expect', 'needs_you'] as const;
 const PROJECT_COLUMNS = ['id', 'title', 'owner', 'stage', 'state', 'next', 'next_date', 'holder', 'your_move'] as const;
-const FLEET_PARTS = ['jobs', 'drift', 'abandoned_before_boot'] as const;
+// `page`: the Machinery rows as the dashboard shows them ({id, item, state, detail, since, your_move}, written by
+// the Mac mini's bin/os-dashboard-data.js, hand-kept rows included); `lists`: when each list was written ({file, at}).
+// They come first, so a result over the cap drops the raw jobs and drift before them.
+const FLEET_PARTS = ['page', 'lists', 'jobs', 'drift', 'abandoned_before_boot'] as const;
 /** Fleet entries have no column list (spec § 3); only plain key names reach a row. */
 const FLEET_KEY_RE = /^[A-Za-z0-9_]{1,64}$/;
 

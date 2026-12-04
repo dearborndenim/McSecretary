@@ -21,6 +21,8 @@ function fixture(): OsSnapshotBody {
         { label: 'planner', kind: 'parked_but_running', since: null, your_move: 'Say "park it"', nested: { x: 1 }, part: 'spoof' },
       ],
       abandoned_before_boot: [{ label: 'old-run', 'bad key!': 'dropped' }],
+      page: [{ id: 'fc-jobs', item: 'Scheduled jobs', state: 'ok', detail: '3 jobs: all as intended.', since: '2026-12-02', your_move: '' }],
+      lists: [{ file: 'todo', at: '2026-12-02T05:31:00-06:00' }],
       unlisted: [{ label: 'never shown' }],
     },
     todo: [
@@ -99,10 +101,12 @@ describe('read tools', () => {
     expect(projects).toEqual([{ id: 'p1', title: 'Floor speed', owner: 'coo', stage: 'weekly', state: null, next: null, next_date: null, holder: null, your_move: null }]);
   });
 
-  it('os_fleet: one row per entry of the three arrays with part, scalars in fleet_meta', () => {
+  it('os_fleet: one row per entry of each part, the dashboard rows and list times first, scalars in fleet_meta', () => {
     storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot');
     const out = structured(callOsTool(db, 'os_fleet', {}, NOW, CALLER));
     expect(out.rows).toEqual([
+      { part: 'page', id: 'fc-jobs', item: 'Scheduled jobs', state: 'ok', detail: '3 jobs: all as intended.', since: '2026-12-02', your_move: '' },
+      { part: 'lists', file: 'todo', at: '2026-12-02T05:31:00-06:00' },
       { part: 'jobs', label: 'com.example.smoke', state: 'on', runs: 3 },
       { part: 'drift', label: 'planner', kind: 'parked_but_running', since: null, your_move: 'Say "park it"' },
       { part: 'abandoned_before_boot', label: 'old-run' },
