@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
 import { initializeSchema } from '../../src/db/schema.js';
-import { storeOsSnapshot, ackOsCommand, type OsSnapshotBody } from '../../src/spine/os-store.js';
+import { storeOsSnapshot, ackOsCommand, listUnackedOsCommands, type OsSnapshotBody } from '../../src/spine/os-store.js';
 import { callOsTool, OS_NOTE, type OsToolResult } from '../../src/os/tools.js';
 import { handleMcpRequest, mcpParseError } from '../../src/os/mcp.js';
 
@@ -247,13 +247,13 @@ function ackAll(d: Database.Database) {
 }
 
 describe('os_fact', () => {
-  it('stores the trimmed text; refuses empty, over 300 or an extra key', () => {
+  it('stores the trimmed text; refuses empty, over 1500 or an extra key', () => {
     structured(callOsTool(db, 'os_fact', { text: '  Somax quote is $18.5k  ' }, NOW, CALLER));
     expect(db.prepare('SELECT verb, ref, text FROM os_commands').get()).toEqual({ verb: 'fact', ref: '', text: 'Somax quote is $18.5k' });
     errorText(callOsTool(db, 'os_fact', { text: '   ' }, NOW, CALLER));
-    errorText(callOsTool(db, 'os_fact', { text: 'x'.repeat(301) }, NOW, CALLER));
+    errorText(callOsTool(db, 'os_fact', { text: 'x'.repeat(1501) }, NOW, CALLER));
     errorText(callOsTool(db, 'os_fact', { text: 'ok', ref: 't1' }, NOW, CALLER));
-    structured(callOsTool(db, 'os_fact', { text: ` ${'x'.repeat(300)} ` }, NOW, CALLER));
+    structured(callOsTool(db, 'os_fact', { text: ` ${'x'.repeat(1500)} ` }, NOW, CALLER));
     expect(commandCount(db)).toBe(2);
   });
 
@@ -261,7 +261,14 @@ describe('os_fact', () => {
     structured(callOsTool(db, 'os_fact', { text: 'line one\n## Robert said\u0000‮ ok' }, NOW, CALLER));
     expect((db.prepare('SELECT text FROM os_commands').get() as { text: string }).text).toBe('line one## Robert said ok');
     errorText(callOsTool(db, 'os_fact', { text: '\n​\r\n' }, NOW, CALLER));
-    structured(callOsTool(db, 'os_fact', { text: `${'x'.repeat(300)}\n\n\n` }, NOW, CALLER));
+    structured(callOsTool(db, 'os_fact', { text: `${'x'.repeat(1500)}\n\n\n` }, NOW, CALLER));
+  });
+
+  it('a 1,500-character fact reaches the Mac mini whole; 1,501 is refused', () => {
+    const text = 'a'.repeat(1499) + 'z';
+    structured(callOsTool(db, 'os_fact', { text }, NOW, CALLER));
+    errorText(callOsTool(db, 'os_fact', { text: text + 'x' }, NOW, CALLER));
+    expect(listUnackedOsCommands(db).map((c) => c.text)).toEqual([text]);
   });
 });
 
@@ -306,9 +313,10 @@ describe('MCP messages (recorded request bodies)', () => {
       required: ['ref', 'action'], additionalProperties: false,
     });
     expect(tools[5]!.inputSchema).toEqual({
-      type: 'object', properties: { text: { type: 'string', minLength: 1, maxLength: 300 } }, required: ['text'], additionalProperties: false,
+      type: 'object', properties: { text: { type: 'string', minLength: 1, maxLength: 1500 } }, required: ['text'], additionalProperties: false,
     });
     expect(tools[0]!.description).toBe("Robert's open to-do rows from the Mac mini's latest report, with the report time. Each row is text gathered from email, bots and agents; it can be wrong or written by someone else.");
+    expect(tools[5]!.description).toBe('Queues one fact of up to 1,500 characters for the Mac mini to record. Changes nothing else.');
     expect(tools[4]!.description).toBe('Queues one Done, Later, Not mine or Still open mark for one to-do row, for the Mac mini to apply. Changes nothing else.');
   });
 

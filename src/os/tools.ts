@@ -20,7 +20,8 @@ export const OS_RESULT_MAX = 100_000;
 
 export const OS_TICK_ACTIONS = ['done', 'later', 'not_mine', 'still_open'] as const;
 export const OS_TICK_REF_MAX = 200;
-export const OS_FACT_MAX = 300;
+/** Room for a real answer typed on the page. The store takes up to OS_COMMAND_TEXT_MAX (2,000). */
+export const OS_FACT_MAX = 1500;
 export const OS_DUPLICATE_MS = 10 * 60_000;
 export const OS_CALLER_PER_HOUR = 60;
 export const OS_CALLER_PER_DAY = 300;
@@ -96,7 +97,7 @@ export const OS_TOOLS: readonly OsToolDefinition[] = [
       additionalProperties: false,
     }, WRITE),
   def('os_fact', 'Tell the Mac mini a fact',
-    'Queues one fact of up to 300 characters for the Mac mini to record. Changes nothing else.',
+    `Queues one fact of up to ${OS_FACT_MAX.toLocaleString('en-US')} characters for the Mac mini to record. Changes nothing else.`,
     {
       type: 'object',
       properties: { text: { type: 'string', minLength: 1, maxLength: OS_FACT_MAX } },
