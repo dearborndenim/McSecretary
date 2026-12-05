@@ -13,7 +13,7 @@ import type Database from 'better-sqlite3';
 import { TIMEZONE } from '../calendar/types.js';
 import { cap, isPlainObject } from './json-object.js';
 
-export const OS_SNAPSHOT_MAX_BYTES = 512 * 1024;
+export const OS_SNAPSHOT_MAX_BYTES = 1024 * 1024;
 export const OS_HISTORY_DAYS = 7;
 /** Every snapshot is kept for this long; older ones are thinned to one per clock hour (UTC). */
 export const OS_FULL_HISTORY_MS = 3_600_000;
@@ -49,14 +49,14 @@ export type ParsedOsSnapshot = { ok: true; body: OsSnapshotBody; bytes: number }
 
 /**
  * The boundary check for `POST /spine/os/snapshot`. `raw` is the request body as received.
- * Every fault is named: over 512 KB, not JSON, not an object, an unknown or missing field,
+ * Every fault is named: over 1 MiB, not JSON, not an object, an unknown or missing field,
  * host/at/boot_time not a non-empty string (≤ 200 chars), at/boot_time not an ISO date-time with
  * a zone, fleet/plan not an object,
  * todo/inflight/projects not an array of flat objects whose values are strings or finite numbers.
  */
 export function parseOsSnapshot(raw: Buffer | string): ParsedOsSnapshot {
   const bytes = typeof raw === 'string' ? Buffer.byteLength(raw, 'utf8') : raw.length;
-  if (bytes > OS_SNAPSHOT_MAX_BYTES) return { ok: false, error: `snapshot is ${bytes} bytes; the limit is ${OS_SNAPSHOT_MAX_BYTES} (512 KB)` };
+  if (bytes > OS_SNAPSHOT_MAX_BYTES) return { ok: false, error: `snapshot is ${bytes} bytes; the limit is ${OS_SNAPSHOT_MAX_BYTES} (1 MiB)` };
   let parsed: unknown;
   try {
     parsed = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));

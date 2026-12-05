@@ -48,8 +48,8 @@ describe('parseOsSnapshot (the POST /spine/os/snapshot boundary)', () => {
   });
 
   it('refuses an oversized snapshot, naming the limit', () => {
-    const big = { ...fixture(), plan: { blob: 'x'.repeat(512 * 1024) } };
-    expect(parseOsSnapshot(JSON.stringify(big))).toEqual({ ok: false, error: expect.stringMatching(/bytes; the limit is 524288 \(512 KB\)/) });
+    const big = { ...fixture(), plan: { blob: 'x'.repeat(1024 * 1024) } };
+    expect(parseOsSnapshot(JSON.stringify(big))).toEqual({ ok: false, error: expect.stringMatching(/bytes; the limit is 1048576 \(1 MiB\)/) });
   });
 
   it('refuses a nested value in a row, naming the row and field', () => {

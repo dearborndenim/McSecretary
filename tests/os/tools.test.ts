@@ -25,6 +25,13 @@ function fixture(): OsSnapshotBody {
       lists: [{ file: 'todo', at: '2026-12-02T05:31:00-06:00' }],
       actors: [{ kind: 'actor', id: 'proj-made-up', title: 'Made-up launch', status: 'draft', sending: false, steps_total: 6, steps_done: 1, streams: ['never shown'] }],
       unlisted: [{ label: 'never shown' }],
+      actor_detail: {
+        'proj-made-up': [
+          { kind: 'stream', actor: 'proj-made-up', id: 'cloth', done: 0, total: 3, part: 'spoof', nested: { x: 1 } },
+          { kind: 'plan', actor: 'proj-made-up', do: 'Chase the mill', late: true },
+        ],
+        'proj-other': [{ kind: 'stream', actor: 'proj-other', id: 'never shown' }],
+      },
     },
     todo: [
       { id: 'l1', bucket: 'later', rank: 1, do: 'Name the label' },
@@ -150,6 +157,24 @@ describe('read tools', () => {
 
   it('a read tool refuses arguments', () => {
     expect(errorText(callOsTool(db, 'os_todo', { limit: 5 }, NOW, CALLER))).toBe('This tool takes no arguments');
+    expect(errorText(callOsTool(db, 'os_projects', { agent: 'x' }, NOW, CALLER))).toBe('This tool takes no arguments');
+  });
+
+  it('os_fleet {agent}: only that agent\'s detail rows, part agent; an unknown agent gives no rows', () => {
+    storeOsSnapshot(db, fixture(), 10, RECEIVED, 'os-snapshot');
+    const out = structured(callOsTool(db, 'os_fleet', { agent: 'proj-made-up' }, NOW, CALLER));
+    expect(out.rows).toEqual([
+      { part: 'agent', kind: 'stream', actor: 'proj-made-up', id: 'cloth', done: 0, total: 3 },
+      { part: 'agent', kind: 'plan', actor: 'proj-made-up', do: 'Chase the mill', late: true },
+    ]);
+    expect(out.fleet_meta).toEqual({ checked_at: '2026-12-02T14:59:00.000Z', mirror_head: 'abc1234' });
+    expect(structured(callOsTool(db, 'os_fleet', { agent: 'proj-nobody' }, NOW, CALLER)).rows).toEqual([]);
+  });
+
+  it('os_fleet refuses a bad agent value or an extra key', () => {
+    for (const args of [{ agent: 'Proj-X' }, { agent: 7 }, { agent: '' }, { agent: 'x'.repeat(65) }, { agent: 'proj-made-up', limit: 5 }, { limit: 5 }, 'proj-made-up']) {
+      expect(errorText(callOsTool(db, 'os_fleet', args, NOW, CALLER))).toMatch(/^os_fleet takes no arguments, or only agent/);
+    }
   });
 });
 
@@ -264,10 +289,13 @@ describe('MCP messages (recorded request bodies)', () => {
       ['os_todo', "Robert's to-do list"], ['os_inflight', 'Background work'], ['os_projects', 'Running projects'],
       ['os_fleet', 'Machinery'], ['os_tick', 'Mark one to-do'], ['os_fact', 'Tell the Mac mini a fact'],
     ]);
-    for (const t of tools.slice(0, 4)) {
-      expect(t.annotations).toEqual({ title: t.title, readOnlyHint: true });
-      expect(t.inputSchema).toEqual({ type: 'object', properties: {}, additionalProperties: false });
-    }
+    for (const t of tools.slice(0, 4)) expect(t.annotations).toEqual({ title: t.title, readOnlyHint: true });
+    for (const t of tools.slice(0, 3)) expect(t.inputSchema).toEqual({ type: 'object', properties: {}, additionalProperties: false });
+    expect(tools[3]!.inputSchema).toEqual({
+      type: 'object',
+      properties: { agent: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,63}$', description: 'A project id: answer with that agent\'s detail rows only.' } },
+      additionalProperties: false,
+    });
     for (const t of tools.slice(4)) expect(t.annotations).toEqual({ title: t.title, readOnlyHint: false, destructiveHint: false });
     expect(tools[4]!.inputSchema).toEqual({
       type: 'object',

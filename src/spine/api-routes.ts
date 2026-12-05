@@ -649,7 +649,7 @@ export function createSpineRouter(deps: SpineRouterDeps) {
             raw = await readBodyBytes(req, OS_SNAPSHOT_MAX_BYTES);
           } catch (err) {
             if (!(err instanceof BodyTooLarge)) throw err;
-            return refuseSnapshot(400, `snapshot is over ${OS_SNAPSHOT_MAX_BYTES} bytes (512 KB)`, true);
+            return refuseSnapshot(400, `snapshot is over ${OS_SNAPSHOT_MAX_BYTES} bytes (1 MiB)`, true);
           }
           const parsed = parseOsSnapshot(raw);
           if (!parsed.ok) return refuseSnapshot(400, parsed.error);

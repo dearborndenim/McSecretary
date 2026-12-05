@@ -35,6 +35,7 @@ const PROJECT_COLUMNS = ['id', 'title', 'owner', 'stage', 'state', 'next', 'next
 // `actors`: the project actors as the dashboard's Agents section shows them (flat rows told apart by `kind`,
 // written by the Mac mini's bin/os-actors.js; claude_code spec 2026-12-05-company-os-actors.md, section 12).
 // They come first, so a result over the cap drops the raw jobs and drift before them.
+// `actor_detail` ({project id: rows}, section 19) is not a part: it is served only by os_fleet {agent}.
 const FLEET_PARTS = ['page', 'lists', 'actors', 'jobs', 'drift', 'abandoned_before_boot'] as const;
 /** Fleet entries have no column list (spec § 3); only plain key names reach a row. */
 const FLEET_KEY_RE = /^[A-Za-z0-9_]{1,64}$/;
@@ -43,6 +44,9 @@ export const MSG_NO_TODO = 'No to-do with that id in the latest list';
 export const MSG_TOO_MANY = 'Too many marks; try later';
 export const MSG_BACKLOG = 'The Mac mini has not taken the earlier marks yet; try later';
 export const MSG_NO_ARGS = 'This tool takes no arguments';
+export const MSG_FLEET_ARGS = 'os_fleet takes no arguments, or only agent: a project id of lowercase letters, digits and hyphens (at most 64)';
+/** A project id, the `agent` argument of os_fleet. */
+const OS_AGENT_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 // ---------------------------------------------------------------------------
 // Tool definitions (tools/list)
@@ -74,7 +78,12 @@ export const OS_TOOLS: readonly OsToolDefinition[] = [
   def('os_projects', 'Running projects',
     `Running projects from the Mac mini's latest report, with the report time. ${ROW_DATA}`, NO_ARGS_SCHEMA, READ),
   def('os_fleet', 'Machinery',
-    `The Mac mini's scheduled jobs and machinery problems from its latest report, with the report time. ${ROW_DATA}`, NO_ARGS_SCHEMA, READ),
+    `The Mac mini's scheduled jobs and machinery problems from its latest report, with the report time. Give agent (a project id) to get only that agent's detail rows instead. ${ROW_DATA}`,
+    {
+      type: 'object',
+      properties: { agent: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,63}$', description: 'A project id: answer with that agent\'s detail rows only.' } },
+      additionalProperties: false,
+    }, READ),
   def('os_tick', 'Mark one to-do',
     'Queues one Done, Later, Not mine or Still open mark for one to-do row, for the Mac mini to apply. Changes nothing else.',
     {
@@ -235,13 +244,16 @@ export function readOsProjects(db: Database.Database, nowIso: string): Record<st
   return fitRows(envelope(snap, rows, nowIso), []);
 }
 
-export function readOsFleet(db: Database.Database, nowIso: string): Record<string, unknown> {
+/**
+ * The fleet rows; with `agent`, only that agent's detail rows from `fleet.actor_detail[agent]`, part `agent`
+ * (claude_code spec 2026-12-05-company-os-actors.md, section 19). An unknown agent gives no rows.
+ */
+export function readOsFleet(db: Database.Database, nowIso: string, agent?: string): Record<string, unknown> {
   const snap = getLatestOsSnapshot(db);
   const fleet: Record<string, unknown> = snap?.body.fleet ?? {};
   const rows: Row[] = [];
-  for (const part of FLEET_PARTS) {
-    const list = fleet[part];
-    if (!Array.isArray(list)) continue;
+  const addRows = (part: string, list: unknown) => {
+    if (!Array.isArray(list)) return;
     for (const entry of list) {
       if (!isPlainObject(entry)) continue;
       const row: Row = { part };
@@ -252,6 +264,12 @@ export function readOsFleet(db: Database.Database, nowIso: string): Record<strin
       }
       rows.push(row);
     }
+  };
+  if (agent !== undefined) {
+    const detail = fleet.actor_detail;
+    if (isPlainObject(detail) && Object.prototype.hasOwnProperty.call(detail, agent)) addRows('agent', detail[agent]);
+  } else {
+    for (const part of FLEET_PARTS) addRows(part, fleet[part]);
   }
   const mirror = fleet.mirror;
   const fleet_meta = {
@@ -346,6 +364,12 @@ export function callOsTool(db: Database.Database, name: string, args: unknown, n
   if (typeof caller !== 'string' || caller.length === 0) throw new Error('callOsTool needs a caller');
   if (Number.isNaN(Date.parse(nowIso))) throw new Error('callOsTool needs an ISO time');
   const now = new Date(nowIso).toISOString();
+  if (name === 'os_fleet') {
+    if (args === undefined || (isPlainObject(args) && Object.keys(args).length === 0)) return okResult(readOsFleet(db, now));
+    const a = argsObject(args, ['agent']);
+    if (!a || typeof a.agent !== 'string' || !OS_AGENT_RE.test(a.agent)) return errorResult(MSG_FLEET_ARGS);
+    return okResult(readOsFleet(db, now, a.agent));
+  }
   const reader = Object.prototype.hasOwnProperty.call(READERS, name) ? READERS[name] : undefined;
   if (reader) {
     if (args !== undefined && !(isPlainObject(args) && Object.keys(args).length === 0)) return errorResult(MSG_NO_ARGS);
