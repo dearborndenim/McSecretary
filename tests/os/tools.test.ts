@@ -23,6 +23,7 @@ function fixture(): OsSnapshotBody {
       abandoned_before_boot: [{ label: 'old-run', 'bad key!': 'dropped' }],
       page: [{ id: 'fc-jobs', item: 'Scheduled jobs', state: 'ok', detail: '3 jobs: all as intended.', since: '2026-12-02', your_move: '' }],
       lists: [{ file: 'todo', at: '2026-12-02T05:31:00-06:00' }],
+      actors: [{ kind: 'actor', id: 'proj-made-up', title: 'Made-up launch', status: 'draft', sending: false, steps_total: 6, steps_done: 1, streams: ['never shown'] }],
       unlisted: [{ label: 'never shown' }],
     },
     todo: [
@@ -107,6 +108,7 @@ describe('read tools', () => {
     expect(out.rows).toEqual([
       { part: 'page', id: 'fc-jobs', item: 'Scheduled jobs', state: 'ok', detail: '3 jobs: all as intended.', since: '2026-12-02', your_move: '' },
       { part: 'lists', file: 'todo', at: '2026-12-02T05:31:00-06:00' },
+      { part: 'actors', kind: 'actor', id: 'proj-made-up', title: 'Made-up launch', status: 'draft', sending: false, steps_total: 6, steps_done: 1 },
       { part: 'jobs', label: 'com.example.smoke', state: 'on', runs: 3 },
       { part: 'drift', label: 'planner', kind: 'parked_but_running', since: null, your_move: 'Say "park it"' },
       { part: 'abandoned_before_boot', label: 'old-run' },

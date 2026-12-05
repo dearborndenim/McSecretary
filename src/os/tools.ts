@@ -32,8 +32,10 @@ const INFLIGHT_COLUMNS = ['id', 'what', 'who', 'started', 'state', 'expect', 'ne
 const PROJECT_COLUMNS = ['id', 'title', 'owner', 'stage', 'state', 'next', 'next_date', 'holder', 'your_move'] as const;
 // `page`: the Machinery rows as the dashboard shows them ({id, item, state, detail, since, your_move}, written by
 // the Mac mini's bin/os-dashboard-data.js, hand-kept rows included); `lists`: when each list was written ({file, at}).
+// `actors`: the project actors as the dashboard's Agents section shows them (flat rows told apart by `kind`,
+// written by the Mac mini's bin/os-actors.js; claude_code spec 2026-12-05-company-os-actors.md, section 12).
 // They come first, so a result over the cap drops the raw jobs and drift before them.
-const FLEET_PARTS = ['page', 'lists', 'jobs', 'drift', 'abandoned_before_boot'] as const;
+const FLEET_PARTS = ['page', 'lists', 'actors', 'jobs', 'drift', 'abandoned_before_boot'] as const;
 /** Fleet entries have no column list (spec § 3); only plain key names reach a row. */
 const FLEET_KEY_RE = /^[A-Za-z0-9_]{1,64}$/;
 
