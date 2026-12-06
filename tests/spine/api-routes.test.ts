@@ -13,6 +13,7 @@ import { getRun } from '../../src/db/run-index-queries.js';
 import { insertEvent, listStaleEvents } from '../../src/db/event-queries.js';
 import { getTrustRow, promoteTrust } from '../../src/db/trust-queries.js';
 import { addOsCommand } from '../../src/spine/os-store.js';
+import { boardToken } from '../../src/os/board-routes.js';
 import { insertProposal } from '../../src/db/proposal-queries.js';
 import type { ProposalInput } from '../../src/spine/types.js';
 import { parseAgentPolicy } from '../../src/spine/agent-policy.js';
@@ -1018,6 +1019,34 @@ describe('agent policy', () => {
       expect(snapshots()).toBe(30);
       expect(db.prepare('SELECT last_contact_status FROM os_watch_state').get()).toEqual({ last_contact_status: 429 });
       warn.mockRestore();
+    });
+
+    it('board_path is in the accepted snapshot answer only, with scorecard_refused when the scorecard was dropped', async () => {
+      const env = { SPINE_ADMIN_TOKEN: 'a'.repeat(40) };
+      const agentKeys = new Map([[KEY, 'marketing-manager'], [BOTS, 'grok-bots'], [INBOX, 'grok-inbox'], [TASK, 'grok-task'], [PURCH, 'grok-purchasing'], [OSK, 'os-snapshot']]);
+      const h = createSpineRouter({
+        db, now: () => NOW, agentKeys, agentPolicy: parseAgentPolicy(POLICY_JSON, agentKeys.values()),
+        brandsDir: path.join(process.cwd(), 'config', 'brands'),
+        file: async () => ({ id: 1, routed: 'card' }), handFetch: handFetch as unknown as SpineRouterDeps['handFetch'], env,
+      });
+      const c = async (method: string, url: string, body?: unknown) => {
+        const r = fakeRes();
+        await h(fakeReq(method, url, body, `Bearer ${OSK}`), r.res);
+        return { status: r.out.status, raw: r.out.body };
+      };
+      const path_ = `/board/${boardToken(env)!}`;
+      const ok = await c('POST', '/spine/os/snapshot', snap);
+      expect(JSON.parse(ok.raw)).toEqual({ id: 1, board_path: path_ });
+      const dropped = await c('POST', '/spine/os/snapshot', { ...snap, scorecard: { format: 'nope', rows: [] } });
+      expect(JSON.parse(dropped.raw)).toEqual({ id: 2, scorecard_refused: 'scorecard format must be scorecard/1', board_path: path_ });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const bad = await c('POST', '/spine/os/snapshot', { ...snap, at: 'x' });
+      expect(bad.status).toBe(400);
+      expect(bad.raw).not.toContain('board');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(boardToken(env)!);
+      warn.mockRestore();
+      expect((await c('GET', '/spine/os/commands?unacked=1')).raw).not.toContain('board');
+      expect((await c('GET', '/spine/policy/self')).raw).not.toContain(boardToken(env)!);
     });
   });
 

@@ -105,6 +105,50 @@ describe('parseOsSnapshot (the POST /spine/os/snapshot boundary)', () => {
   });
 });
 
+describe('parseOsSnapshot: the optional team scorecard', () => {
+  const card = (rows: unknown[] = [{ id: 'pairs-sewn', label: 'Pairs sewn', value: 412, status: 'on' }]) =>
+    ({ format: 'scorecard/1', as_of: '2026-12-06T15:00:00.000Z', team: true, rows });
+
+  it('accepts a good scorecard and stores it with the snapshot', () => {
+    const db = new Database(':memory:'); initializeSchema(db);
+    const parsed = parseOsSnapshot(JSON.stringify({ ...fixture(), scorecard: card() }));
+    expect(parsed).toMatchObject({ ok: true });
+    if (!parsed.ok) return;
+    expect(parsed.scorecard_refused).toBeUndefined();
+    storeOsSnapshot(db, parsed.body, parsed.bytes, NOW, 'os-snapshot');
+    expect(getLatestOsSnapshot(db)!.body.scorecard).toEqual(card());
+    db.close();
+  });
+
+  it('drops each kind of bad scorecard with a reason and still stores the snapshot', () => {
+    const cases: Array<[unknown, RegExp]> = [
+      [null, /^scorecard must be an object$/],
+      [[card()], /^scorecard must be an object$/],
+      [{ ...card(), format: 'scorecard/2' }, /^scorecard format must be scorecard\/1$/],
+      [{ ...card(), rows: {} }, /^scorecard rows must be an array$/],
+      [card(Array.from({ length: 201 }, () => ({}))), /^scorecard has 201 rows; the limit is 200$/],
+      [card([{}, 'x']), /^scorecard rows\[1\] must be an object$/],
+      [card([{ note: 'x'.repeat(60_000) }]), /^scorecard is \d+ bytes; the limit is 60000$/],
+    ];
+    for (const [scorecard, reason] of cases) {
+      const db = new Database(':memory:'); initializeSchema(db);
+      const parsed = parseOsSnapshot(JSON.stringify({ ...fixture(), scorecard }));
+      expect(parsed.ok).toBe(true);
+      if (!parsed.ok) return;
+      expect(parsed.scorecard_refused).toMatch(reason);
+      expect('scorecard' in parsed.body).toBe(false);
+      storeOsSnapshot(db, parsed.body, parsed.bytes, NOW, 'os-snapshot');
+      expect(getLatestOsSnapshot(db)!.body).toEqual(fixture());
+      db.close();
+    }
+  });
+
+  it('a snapshot without one is unchanged', () => {
+    const parsed = parseOsSnapshot(JSON.stringify(fixture()));
+    expect(parsed).toEqual({ ok: true, body: fixture(), bytes: Buffer.byteLength(JSON.stringify(fixture())) });
+  });
+});
+
 describe('os_commands', () => {
   let db: Database.Database;
   beforeEach(() => { db = new Database(':memory:'); initializeSchema(db); });

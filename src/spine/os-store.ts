@@ -33,6 +33,11 @@ const STRING_FIELDS = ['host', 'at', 'boot_time'] as const;
 const OBJECT_FIELDS = ['fleet', 'plan'] as const;
 const ROW_FIELDS = ['todo', 'inflight', 'projects'] as const;
 const STRING_FIELD_MAX = 200;
+/** The optional team scorecard (claude_code spec 2026-12-06-board-scorecard, package S3b). */
+const OPTIONAL_FIELDS = ['scorecard'] as const;
+export const OS_SCORECARD_FORMAT = 'scorecard/1';
+export const OS_SCORECARD_MAX_ROWS = 200;
+export const OS_SCORECARD_MAX_BYTES = 60_000;
 
 export interface OsSnapshotBody {
   host: string;
@@ -43,9 +48,32 @@ export interface OsSnapshotBody {
   inflight: Array<Record<string, string | number>>;
   projects: Array<Record<string, string | number>>;
   plan: Record<string, unknown>;
+  /** The team scorecard (`scorecard/1`), only when it passed `checkScorecard`. */
+  scorecard?: Record<string, unknown>;
 }
 
-export type ParsedOsSnapshot = { ok: true; body: OsSnapshotBody; bytes: number } | { ok: false; error: string };
+export type ParsedOsSnapshot =
+  | { ok: true; body: OsSnapshotBody; bytes: number; scorecard_refused?: string }
+  | { ok: false; error: string };
+
+/**
+ * The optional `scorecard` field: a plain object with `format` `scorecard/1`, `rows` an array of at
+ * most 200 plain objects, at most 60,000 bytes serialized. Returns the reason it is refused, or null.
+ * A refused scorecard is dropped; it never refuses the snapshot.
+ */
+export function checkScorecard(v: unknown): string | null {
+  if (!isPlainObject(v)) return 'scorecard must be an object';
+  if (v.format !== OS_SCORECARD_FORMAT) return `scorecard format must be ${OS_SCORECARD_FORMAT}`;
+  const rows = v.rows;
+  if (!Array.isArray(rows)) return 'scorecard rows must be an array';
+  if (rows.length > OS_SCORECARD_MAX_ROWS) return `scorecard has ${rows.length} rows; the limit is ${OS_SCORECARD_MAX_ROWS}`;
+  for (let i = 0; i < rows.length; i++) {
+    if (!isPlainObject(rows[i])) return `scorecard rows[${i}] must be an object`;
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(v), 'utf8');
+  if (bytes > OS_SCORECARD_MAX_BYTES) return `scorecard is ${bytes} bytes; the limit is ${OS_SCORECARD_MAX_BYTES}`;
+  return null;
+}
 
 /**
  * The boundary check for `POST /spine/os/snapshot`. `raw` is the request body as received.
@@ -53,6 +81,7 @@ export type ParsedOsSnapshot = { ok: true; body: OsSnapshotBody; bytes: number }
  * host/at/boot_time not a non-empty string (≤ 200 chars), at/boot_time not an ISO date-time with
  * a zone, fleet/plan not an object,
  * todo/inflight/projects not an array of flat objects whose values are strings or finite numbers.
+ * The optional `scorecard` is checked last; a bad one is dropped and named in `scorecard_refused`.
  */
 export function parseOsSnapshot(raw: Buffer | string): ParsedOsSnapshot {
   const bytes = typeof raw === 'string' ? Buffer.byteLength(raw, 'utf8') : raw.length;
@@ -65,7 +94,7 @@ export function parseOsSnapshot(raw: Buffer | string): ParsedOsSnapshot {
   }
   if (!isPlainObject(parsed)) return { ok: false, error: 'snapshot must be a JSON object' };
   for (const k of Object.keys(parsed)) {
-    if (!(SNAPSHOT_FIELDS as readonly string[]).includes(k)) return { ok: false, error: `unknown field ${cap(k, 64)}` };
+    if (!(SNAPSHOT_FIELDS as readonly string[]).includes(k) && !(OPTIONAL_FIELDS as readonly string[]).includes(k)) return { ok: false, error: `unknown field ${cap(k, 64)}` };
   }
   for (const k of SNAPSHOT_FIELDS) {
     if (!(k in parsed)) return { ok: false, error: `missing field ${k}` };
@@ -95,7 +124,12 @@ export function parseOsSnapshot(raw: Buffer | string): ParsedOsSnapshot {
       }
     }
   }
-  return { ok: true, body: parsed as unknown as OsSnapshotBody, bytes };
+  const body = parsed as unknown as OsSnapshotBody;
+  if (!('scorecard' in parsed)) return { ok: true, body, bytes };
+  const refused = checkScorecard(parsed.scorecard);
+  if (refused === null) return { ok: true, body, bytes };
+  const { scorecard: _dropped, ...kept } = body;
+  return { ok: true, body: kept, bytes, scorecard_refused: refused };
 }
 
 /**

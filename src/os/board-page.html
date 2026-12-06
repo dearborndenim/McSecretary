@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Team board</title>
+</head>
+<body>
+<h1>Team board</h1>
+<p>The board is being built</p>
+<p id="counts">Loading…</p>
+<script>
+(function () {
+  var out = document.getElementById('counts');
+  fetch(location.pathname.replace(/\/$/, '') + '/data', { cache: 'no-store' })
+    .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+    .then(function (d) {
+      var rows = d && d.scorecard && Array.isArray(d.scorecard.rows) ? d.scorecard.rows.length : 0;
+      out.textContent = d && d.scorecard
+        ? rows + ' numbers, received ' + (d.received_at || 'unknown') + '.'
+        : 'No scorecard yet.';
+    })
+    .catch(function () { out.textContent = 'Could not load the numbers.'; });
+})();
+</script>
+</body>
+</html>

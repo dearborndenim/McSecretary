@@ -18,6 +18,7 @@ let _lionsHttp: SpineHttp | null = null;
 let _rfqFilesHttp: SpineHttp | null = null;
 let _staffUiHttp: SpineHttp | null = null;
 let _osConnectorHttp: SpineHttp | null = null;
+let _boardHttp: SpineHttp | null = null;
 
 /**
  * Wired from src/index.ts. Owns every `/os/` and `/.well-known/oauth-` path —
@@ -41,6 +42,11 @@ export function setSpineHttpHandler(handler: SpineHttp): void {
 /** Wired from src/index.ts. Handles /lions and /lions/* (see src/lions/routes.ts). */
 export function setLionsHttpHandler(handler: SpineHttp): void {
   _lionsHttp = handler;
+}
+
+/** Wired from src/index.ts. Handles /board and /board/* — the team's live board (src/os/board-routes.ts). */
+export function setBoardHttpHandler(handler: SpineHttp): void {
+  _boardHttp = handler;
 }
 
 /**
@@ -218,6 +224,10 @@ export function startApiServer(port: number = 3000): http.Server {
 
     if (_lionsHttp && (req.url ?? '').startsWith('/lions')) {
       if (await _lionsHttp(req, res)) return;
+    }
+
+    if (_boardHttp && (req.url ?? '').startsWith('/board')) {
+      if (await _boardHttp(req, res)) return;
     }
 
     if (_rfqFilesHttp && (req.url ?? '').startsWith('/files/rfq/')) {

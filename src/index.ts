@@ -47,6 +47,7 @@ import {
   setBriefingPreviewCacheProvider,
   setSpineHttpHandler,
   setLionsHttpHandler,
+  setBoardHttpHandler,
   setRfqFilesHttpHandler,
   setStaffUiHttpHandler,
   setOsConnectorHttpHandler,
@@ -55,6 +56,7 @@ import { createLoginLimiter } from './staff/ui/auth.js';
 import { createOsOAuth } from './os/oauth-routes.js';
 import { createOsConnectorHttp } from './os/connector-http.js';
 import { createLionsRouter } from './lions/routes.js';
+import { createBoardRouter } from './os/board-routes.js';
 import { runLionsCheck, formatScheduleForTelegram } from './lions/check.js';
 import { getActiveAlerts, getLatestSnapshot } from './lions/store.js';
 import { lionsConfig } from './lions/config.js';
@@ -2001,6 +2003,9 @@ async function main() {
     runCheck: () => runLionsCheck({ db }),
     now: () => new Date().toISOString(),
   }));
+
+  // The team's live board at /board/<token> (404 everywhere until SPINE_ADMIN_TOKEN is set).
+  setBoardHttpHandler(createBoardRouter({ db, env: process.env, now: () => new Date().toISOString() }));
 
   bot.on('callback_query:data', async (ctx) => {
     const data = ctx.callbackQuery.data;

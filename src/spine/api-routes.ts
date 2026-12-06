@@ -35,6 +35,7 @@ import {
   ackOsCommand, countOsSnapshotsSince, listUnackedOsCommands, OS_ACK_RESULT_MAX, OS_SNAPSHOT_MAX_BYTES, OS_SNAPSHOTS_PER_HOUR,
   parseOsSnapshot, recordOsContact, storeOsSnapshot,
 } from './os-store.js';
+import { boardPath } from '../os/board-routes.js';
 import { listTrustRowsForAgent, promoteTrust, getTrustRow, TRUST_WILDCARD } from '../db/trust-queries.js';
 import type { Routed } from './router.js';
 import type { OutcomeInput, ProposalInput, RunIndexInput, SpineEventInput, TrustLevel } from './types.js';
@@ -656,7 +657,13 @@ export function createSpineRouter(deps: SpineRouterDeps) {
           const now = deps.now();
           const id = storeOsSnapshot(deps.db, parsed.body, parsed.bytes, now, agent);
           recordOsContact(deps.db, now, 200, null);
-          json(res, 200, { id });
+          // The team board's link goes only to this authenticated, os_snapshot-granted caller; never logged.
+          const board = boardPath(deps.env);
+          json(res, 200, {
+            id,
+            ...(parsed.scorecard_refused !== undefined ? { scorecard_refused: parsed.scorecard_refused } : {}),
+            ...(board !== null ? { board_path: board } : {}),
+          });
           return true;
         }
         if (req.method === 'GET' && pathname === '/spine/os/commands') {
