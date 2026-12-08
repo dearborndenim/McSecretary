@@ -235,8 +235,34 @@ export function osDashboardUrl(env: Record<string, string | undefined>): string 
 export interface OsDigest {
   /** Structured counts for later use (`args.os`). */
   os: { today: number; week: number; sitting: number; problems: number; as_of: string; url: string };
-  /** The ONE line appended to the digest's `message`. The list itself lives on the dashboard, never here. */
+  /** The counts line appended to the digest's `message`. */
   line: string;
+  /**
+   * The lines under it (OP-20261208-010: Chief cannot open the dashboard, so the counts alone told it
+   * nothing): one per machine problem (what, since, the move) and one per today item (what, for whom, due).
+   * Empty when the snapshot is stale. The week and sitting lists stay on the dashboard.
+   */
+  details: string[];
+}
+
+function str(v: unknown): string { return typeof v === 'string' ? v.trim() : ''; }
+
+function osDetailLines(fleet: Record<string, unknown>, todo: Array<Record<string, unknown>>): string[] {
+  const out: string[] = [];
+  const drift = Array.isArray(fleet.drift) ? fleet.drift : [];
+  for (const d of drift) {
+    if (!isPlainObject(d) || str(d.your_move) === '') continue;
+    const since = str(d.since) ? `, since ${str(d.since).slice(0, 10)}` : '';
+    out.push(`Machine problem: ${cap(str(d.label), 80)}: ${cap(str(d.detail), 200)}${since}. Your move: ${cap(str(d.your_move), 200)}`);
+  }
+  const today = todo.filter((r) => r.bucket === 'today')
+    .sort((a, b) => (Number(a.rank) || 99) - (Number(b.rank) || 99));
+  today.forEach((r, i) => {
+    const who = str(r.who_asked) ? ` For: ${cap(str(r.who_asked), 100)}.` : '';
+    const due = str(r.due_label) || str(r.due);
+    out.push(`Today ${i + 1}. ${cap(str(r.do), 200)}.${who} Due: ${due ? cap(due, 60) : 'no date'}.`);
+  });
+  return out;
 }
 
 /**
@@ -253,8 +279,12 @@ export function buildOsDigest(snap: Pick<OsSnapshotRow, 'received_at' | 'body'> 
   const problems = drift.filter((d) => isPlainObject(d) && typeof d.your_move === 'string' && d.your_move.trim() !== '').length;
   const os = { today: bucket('today'), week: bucket('week'), sitting: bucket('sitting'), problems, as_of: snap.received_at, url };
   if (Date.parse(nowIso) - Date.parse(snap.received_at) > OS_DIGEST_STALE_MS) {
-    return { os, line: `No report from the Mac mini since ${ctLabel(snap.received_at, nowIso)}. ${url}` };
+    return { os, line: `No report from the Mac mini since ${ctLabel(snap.received_at, nowIso)}. ${url}`, details: [] };
   }
   const machine = problems === 0 ? '' : ` ${problems} machine problem${problems === 1 ? ' needs' : 's need'} you.`;
-  return { os, line: `What you need to do: ${os.today} today, ${os.week} this week, ${os.sitting} for one sitting.${machine} ${url}` };
+  return {
+    os,
+    line: `What you need to do: ${os.today} today, ${os.week} this week, ${os.sitting} for one sitting.${machine} ${url}`,
+    details: osDetailLines(fleet, todo),
+  };
 }
