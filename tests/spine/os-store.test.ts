@@ -154,6 +154,11 @@ describe('buildOsDigest (the digest line and args.os)', () => {
     expect(buildOsDigest({ received_at: '2026-12-02T15:00:00.000Z', body: f }, NOW, URL)).toEqual({
       os: { today: 2, week: 1, sitting: 1, problems: 1, as_of: '2026-12-02T15:00:00.000Z', url: URL },
       line: `What you need to do: 2 today, 1 this week, 1 for one sitting. 1 machine problem needs you. ${URL}`,
+      details: [
+        'Machine problem: production-planner: parked, but loaded, since 2026-11-29. Your move: Say "park it"',
+        'Today 1. Sign Claude in again on the Mac mini. Due: before Dec 3.',
+        'Today 2. Decide the USAFA cadet tee bid. Due: no date.',
+      ],
     });
   });
 
@@ -162,6 +167,20 @@ describe('buildOsDigest (the digest line and args.os)', () => {
     f.fleet.drift = [{ label: 'grok-inbox', kind: 'silent', since: null, detail: '', your_move: ' ' }];
     expect(buildOsDigest({ received_at: NOW, body: f }, NOW, URL)!.line)
       .toBe(`What you need to do: 2 today, 1 this week, 0 for one sitting. ${URL}`);
+  });
+
+  it('lists today in rank order with who asked and due, and nothing when stale (OP-20261208-010)', () => {
+    const f = fixture();
+    f.todo = [
+      { id: 'b', bucket: 'today', rank: 2, do: 'Run ADP payroll', who_asked: 'chief digest', due_label: '', due: '2026-12-09' },
+      { id: 'a', bucket: 'today', rank: 1, do: 'Sign the forms', who_asked: 'Skills for Chicago', due_label: 'by Tue Dec 8' },
+      { id: 'w', bucket: 'week', rank: 1, do: 'Not today', due_label: '' },
+    ];
+    expect(buildOsDigest({ received_at: NOW, body: f }, NOW, URL)!.details.slice(1)).toEqual([
+      'Today 1. Sign the forms. For: Skills for Chicago. Due: by Tue Dec 8.',
+      'Today 2. Run ADP payroll. For: chief digest. Due: 2026-12-09.',
+    ]);
+    expect(buildOsDigest({ received_at: '2026-11-30T15:02:00.000Z', body: f }, NOW, URL)!.details).toEqual([]);
   });
 
   it('is null with no snapshot', () => {

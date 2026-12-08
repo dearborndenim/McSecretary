@@ -429,12 +429,12 @@ export async function buildChiefDigest(d: DigestDeps): Promise<BuiltDigest> {
     errors,
   };
   // Company OS (plan 2026-12-01 package 0.3): one line at the end of `message` pointing at the
-  // dashboard, plus small counts in args.os. Nothing at all until the Mac mini has posted a snapshot.
-  // It never changes `notify` or anything else the digest does; the list itself is not repeated here.
+  // dashboard, then the machine problems and today's items in words (OP-20261208-010), plus small counts
+  // in args.os. Nothing at all until the Mac mini has posted a snapshot. It never changes `notify`.
   try {
     const os = buildOsDigest(getLatestOsSnapshot(d.db), nowIso, osDashboardUrl(d.env));
     if (os) {
-      args.message = `${args.message as string}\n${os.line}`;
+      args.message = [`${args.message as string}`, os.line, ...os.details].join('\n');
       args.os = os.os;
     }
   } catch (err) {
