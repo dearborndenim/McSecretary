@@ -148,7 +148,7 @@ describe('buildChiefDigest', () => {
     g.drafts.set(ROB, [
       { ...draft, id: 'wire', subject: 'Account 123456789012', body: { contentType: 'text', content: wire } },
       { ...draft, id: 'plain', subject: 'PO', body: { contentType: 'text', content: 'Tracking 420606241234567890, call 312-555-0142.' } },
-      { ...draft, id: 'phone', subject: 'Phone', body: { contentType: 'text', content: 'For your account call 312-555-0142.' } },
+      { ...draft, id: 'phone', subject: 'Phone', body: { contentType: 'text', content: 'For your account call 312-555-0142. Invoice 123456789 and payout #987654321, account ending 4242.' } },
       { ...draft, id: 'cut', subject: 'Cut', body: { contentType: 'text', content: `${filler} 123456789012345 account` } },
     ]);
     insertSweepLog(db, { message_id: 'm9', mailbox: ROB, received_at: '2026-11-10T17:00:00.000Z', sender: 'ap@mill.example', subject: 'Wire', lane: 'keep', folder: null, bot: null, unsubscribed: false, mode: 'live', note: null, at: '2026-11-10T17:00:00.000Z', key_facts: 'New routing 987654321.' });
@@ -158,7 +158,7 @@ describe('buildChiefDigest', () => {
     expect(drafts[0].subject).toBe('Account [bank number masked]');
     expect(drafts[0].body).toBe('Chase Bank Routing Number\n[bank number masked] routing number\n[bank number masked] account number information\n\nwire instructions\nLine of Credit Account Number [bank number masked]');
     expect(drafts[1].body).toBe('Tracking 420606241234567890, call 312-555-0142.');
-    expect(drafts[2].body).toBe('For your account call 312-555-0142.');
+    expect(drafts[2].body).toBe('For your account call 312-555-0142. Invoice 123456789 and payout #987654321, account ending 4242.');
     expect(drafts[3].body).not.toMatch(/\d/);
     expect(sweep.left_in_inbox[0].key_facts).toBe('New routing [bank number masked].');
     const items = db.prepare('SELECT subject FROM chief_digest_items WHERE n = 1').get();
