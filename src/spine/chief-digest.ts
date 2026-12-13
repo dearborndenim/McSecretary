@@ -39,6 +39,7 @@ import {
 import { TIMEZONE } from '../calendar/types.js';
 import { fromAddress, mailboxAddress } from './email-hand.js';
 import { cap, isPlainObject, safeJsonObject } from './json-object.js';
+import { maskBankNumbers, maskBankNumbersDeep } from './mask-bank.js';
 import { buildOsDigest, getLatestOsSnapshot, osDashboardUrl } from './os-store.js';
 import type { ProposalRow, SpineEventInput } from './types.js';
 
@@ -117,7 +118,7 @@ export function digestIdFor(now: Date): string {
   return `cd-${iso.slice(0, 10).replace(/-/g, '')}T${iso.slice(11, 16).replace(':', '')}Z`;
 }
 
-/** Plain text with its line breaks (HTML tags dropped when `html`), at most `max` chars. */
+/** Plain text with its line breaks (HTML tags dropped when `html`), bank numbers masked, at most `max` chars. */
 export function plainBody(text: string, html = false, max = BODY_MAX): { body: string; truncated: boolean } {
   let t = text.replace(/\r\n?/g, '\n');
   if (html) {
@@ -125,6 +126,7 @@ export function plainBody(text: string, html = false, max = BODY_MAX): { body: s
       .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
   }
   t = t.split('\n').map((l) => l.replace(/[ \t]+/g, ' ').trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  t = maskBankNumbers(t); // before the cut, so a cut cannot part a number from its label
   return t.length > max ? { body: t.slice(0, max), truncated: true } : { body: t, truncated: false };
 }
 
@@ -168,7 +170,7 @@ export function draftFromGraph(raw: unknown, mailbox: string): OutlookDraft | nu
     change_key: typeof raw.changeKey === 'string' ? raw.changeKey : null,
     created_at: typeof raw.createdDateTime === 'string' ? raw.createdDateTime : null,
     last_modified: typeof raw.lastModifiedDateTime === 'string' ? raw.lastModifiedDateTime : null,
-    subject: cap(typeof raw.subject === 'string' ? raw.subject : '', SUBJECT_MAX),
+    subject: cap(maskBankNumbers(typeof raw.subject === 'string' ? raw.subject : ''), SUBJECT_MAX),
     to: addresses(raw.toRecipients),
     cc: addresses(raw.ccRecipients),
     bcc_count: addresses(raw.bccRecipients).length,
@@ -217,7 +219,7 @@ export function proposalDraft(p: ProposalRow, env: Record<string, string | undef
     from_mailbox: fromAddress(env) || mailboxAddress(env),
     to: emailList(b.to),
     cc: emailList(b.cc),
-    subject: cap(typeof b.subject === 'string' ? b.subject : '', SUBJECT_MAX),
+    subject: cap(maskBankNumbers(typeof b.subject === 'string' ? b.subject : ''), SUBJECT_MAX),
     body: body.body,
     body_truncated: body.truncated,
     attachment_count: Array.isArray(b.attachments) ? b.attachments.length : 0,
@@ -410,7 +412,7 @@ export async function buildChiefDigest(d: DigestDeps): Promise<BuiltDigest> {
     }
   }
 
-  const sweep = summarizeSweep(sweepRowsBetween(d.db, since, nowIso));
+  const sweep = summarizeSweep(maskBankNumbersDeep(sweepRowsBetween(d.db, since, nowIso)));
   // The approve code: only when there is something to approve, only to Robert's own chat.
   const code = codeRequired(d.env) && drafts.length > 0 ? String(crypto.randomInt(0, 10_000)).padStart(4, '0') : null;
   const args: Record<string, unknown> = {
