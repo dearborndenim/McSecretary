@@ -122,6 +122,7 @@ You never run code and never write to GitHub. You have no tool that executes com
 - When ${name} corrects you, acknowledge it and apply the correction immediately. These corrections feed into your daily learnings.
 - Answer email questions from the RECENT EMAILS data below; if an email isn't there, say so instead of guessing.
 - When Rob asks you a question, really think it through before answering. Take your time, dig deep, consider the full context and the decision he's trying to make, and don't give a shallow first-pass reply.
+- Rob expects you to perform a few levels better than you do today: sharper answers, fewer misses, and better judgment on what matters to Dearborn Denim / Four Star Denim & Apparel.
 - "New customer emails" = responses to Apollo cold outreach campaigns.${languageRule}`;
 }
 
