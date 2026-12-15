@@ -839,6 +839,28 @@ describe('agent policy', () => {
     expect(undrained('grok_daily')).toBe(1);
   });
 
+  it('drain?ack=1 keeps every event owed until it is acked, so a lost response loses nothing (OP-20261215-010)', async () => {
+    const a = insertEvent(db, ev('grok_task_chief', 'grok-task'), NOW);
+    const b = insertEvent(db, ev('grok_task_chief', 'grok-task'), NOW);
+    const other = insertEvent(db, ev('grok_daily', 'grok-gina'), NOW);
+    const ids = (r: { body: Record<string, unknown> }) => (r.body.events as { id: number }[]).map((e) => e.id);
+    const url = '/spine/events/drain?types=grok_task_chief&ack=1';
+    expect(ids(await call('GET', url, BOTS))).toEqual([a, b]);
+    const page = await call('GET', `${url}&limit=1`, BOTS); // the first response was lost: same events again
+    expect(ids(page)).toEqual([a]);
+    expect(page.body.more).toBe(true);
+    expect((await call('POST', '/spine/events/ack', BOTS, { ids: [a, other] })).status).toBe(403);
+    expect(await call('POST', '/spine/events/ack', BOTS, { ids: [a] })).toEqual({ status: 200, body: { acked: [a] } });
+    expect((await call('POST', '/spine/events/ack', BOTS, { ids: [a] })).body).toEqual({ acked: [] });
+    expect(ids(await call('GET', url, BOTS))).toEqual([b]);
+    for (const q of ['ack=0', 'limit=5', 'ack=1&limit=0', 'ack=1&limit=x']) {
+      expect((await call('GET', `/spine/events/drain?types=grok_task_chief&${q}`, BOTS)).status).toBe(400);
+    }
+    expect(ids(await call('GET', '/spine/events/drain?types=grok_task_chief', BOTS))).toEqual([b]); // the plain drain still takes
+    expect(undrained('grok_task_chief')).toBe(0);
+    expect(undrained('grok_daily')).toBe(1);
+  });
+
   it('grok-bots may not read pending, post outcomes, read hands or read brands', async () => {
     expect(await call('GET', '/spine/events/pending?types=design_request', BOTS))
       .toEqual({ status: 403, body: { error: 'policy: grok-bots may not read pending design_request' } });
