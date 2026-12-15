@@ -53,27 +53,60 @@ function owedArgs(db: Database.Database, agent: string, nowIso: string): (string
 export function drainEvents(
   db: Database.Database, agent: string, types: string[], nowIso: string, brandId?: string,
 ): SpineEventRow[] {
+  return db.transaction(() => claimEvents(db, agent, peekEvents(db, agent, types, nowIso, brandId), nowIso))();
+}
+
+/**
+ * The events a drain would return, oldest first, recording nothing: the read half of an
+ * acknowledged drain (`drain?ack=1`). They stay owed until `ackEvents` names them.
+ */
+export function peekEvents(
+  db: Database.Database, agent: string, types: string[], nowIso: string, brandId?: string, limit?: number,
+): SpineEventRow[] {
   if (types.length === 0) return [];
-  const cutover = deliveryCutoverId(db);
   const marks = types.map(() => '?').join(',');
   const brandClause = brandId === undefined ? '' : ' AND e.brand_id = ?';
-  const args: (string | number)[] = [...owedArgs(db, agent, nowIso), ...types, ...(brandId === undefined ? [] : [brandId])];
+  const args: (string | number)[] = [...owedArgs(db, agent, nowIso), ...types, ...(brandId === undefined ? [] : [brandId]), limit ?? -1];
+  return db.prepare(
+    `SELECT e.* FROM spine_events e WHERE ${OWED} AND e.event_type IN (${marks})${brandClause} ORDER BY e.id ASC LIMIT ?`,
+  ).all(...args) as SpineEventRow[];
+}
+
+/** Record `rows` drained by `agent`; returns the ones this call took. Run inside a transaction. */
+function claimEvents(db: Database.Database, agent: string, rows: SpineEventRow[], nowIso: string): SpineEventRow[] {
+  const cutover = deliveryCutoverId(db);
   const legacy = db.prepare('UPDATE spine_events SET drained_by = ?, drained_at = ? WHERE id = ? AND drained_at IS NULL');
   const deliver = db.prepare('INSERT OR IGNORE INTO spine_event_deliveries (event_id, agent, drained_at) VALUES (?, ?, ?)');
+  const claimed: SpineEventRow[] = [];
+  for (const r of rows) {
+    if (r.id <= cutover) {
+      if (legacy.run(agent, nowIso, r.id).changes === 1) claimed.push({ ...r, drained_by: agent, drained_at: nowIso });
+    } else if (deliver.run(r.id, agent, nowIso).changes === 1) {
+      legacy.run(agent, nowIso, r.id);
+      claimed.push({ ...r, drained_by: agent, drained_at: nowIso });
+    }
+  }
+  return claimed;
+}
+
+/** The event types of `ids` (unknown ids are left out), for the ack route's policy check. */
+export function eventTypesOf(db: Database.Database, ids: number[]): string[] {
+  const marks = ids.map(() => '?').join(',');
+  return (db.prepare(`SELECT DISTINCT event_type FROM spine_events WHERE id IN (${marks})`).all(...ids) as { event_type: string }[])
+    .map((r) => r.event_type);
+}
+
+/**
+ * The write half of an acknowledged drain: record `ids` drained by `agent` and return the ids
+ * this call took. An id already taken, unknown or not owed to `agent` is skipped, so a repeat is safe.
+ */
+export function ackEvents(db: Database.Database, agent: string, ids: number[], nowIso: string): number[] {
+  if (ids.length === 0) return [];
   return db.transaction(() => {
     const rows = db.prepare(
-      `SELECT e.* FROM spine_events e WHERE ${OWED} AND e.event_type IN (${marks})${brandClause} ORDER BY e.id ASC`,
-    ).all(...args) as SpineEventRow[];
-    const claimed: SpineEventRow[] = [];
-    for (const r of rows) {
-      if (r.id <= cutover) {
-        if (legacy.run(agent, nowIso, r.id).changes === 1) claimed.push({ ...r, drained_by: agent, drained_at: nowIso });
-      } else if (deliver.run(r.id, agent, nowIso).changes === 1) {
-        legacy.run(agent, nowIso, r.id);
-        claimed.push({ ...r, drained_by: agent, drained_at: nowIso });
-      }
-    }
-    return claimed;
+      `SELECT e.* FROM spine_events e WHERE ${OWED} AND e.id IN (${ids.map(() => '?').join(',')}) ORDER BY e.id ASC`,
+    ).all(...owedArgs(db, agent, nowIso), ...ids) as SpineEventRow[];
+    return claimEvents(db, agent, rows, nowIso).map((r) => r.id);
   })();
 }
 

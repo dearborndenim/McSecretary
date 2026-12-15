@@ -22,7 +22,7 @@ import {
   acceptedContentType, cleanFileName, countFilesSince, DEFAULT_FILES_PER_HOUR, FILE_ID_RE, FILE_MAX_BYTES,
   getSpineFile, pruneExpiredFiles, storeSpineFile,
 } from './files.js';
-import { insertEvent, drainEvents, countPendingByType, countEventsSince } from '../db/event-queries.js';
+import { insertEvent, drainEvents, peekEvents, ackEvents, eventTypesOf, countPendingByType, countEventsSince } from '../db/event-queries.js';
 import { insertOutcome } from '../db/outcome-queries.js';
 import { countProposalsSince } from '../db/proposal-queries.js';
 import { upsertRun } from '../db/run-index-queries.js';
@@ -67,6 +67,8 @@ const BRAND_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
 const NAME_MAX = 128;
 const MAX_PENDING_TYPES = 50;
+/** Most events one `drain?ack=1` page returns, and most ids one ack takes. */
+const MAX_ACK_EVENTS = 100;
 const OS_ACK_RE = /^\/spine\/os\/commands\/([1-9]\d{0,15})\/ack$/;
 const SWEEP_LOG_DEFAULT_LIMIT = 500;
 const SWEEP_LOG_MAX_LIMIT = 2000;
@@ -95,8 +97,10 @@ function refusedDrainType(policy: AgentPolicyEntry | null, types: string[]): str
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(body));
+  // Content-Length, not chunked: a client can tell a cut-off body from a whole one.
+  const text = JSON.stringify(body);
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
+  res.end(text);
 }
 
 /** 403 for a request the caller's AGENT_POLICY entry does not grant. `thing` is sliced to 64 chars. */
@@ -516,9 +520,36 @@ export function createSpineRouter(deps: SpineRouterDeps) {
         if (refused !== undefined) return refuse(res, agent, 'drain', refused);
         const brand = optionalBrandParam(params);
         if (brand === null) { json(res, 400, { error: 'brand must be a lowercase slug' }); return true; }
+        // ack=1: nothing is recorded until POST /spine/events/ack names the ids, so a response lost on
+        // the way back loses no event (OP-20261215-010).
+        if (params.has('ack') || params.has('limit')) {
+          const limit = params.has('limit') ? Number(params.get('limit')) : MAX_ACK_EVENTS;
+          if (params.get('ack') !== '1' || !Number.isInteger(limit) || limit < 1 || limit > MAX_ACK_EVENTS) {
+            json(res, 400, { error: `ack must be 1, and limit (only with ack=1) 1 to ${MAX_ACK_EVENTS}` });
+            return true;
+          }
+          const rows = peekEvents(deps.db, agent, types, deps.now(), brand, limit + 1);
+          const page = rows.slice(0, limit).map((e) => ({ ...e, payload: JSON.parse(e.payload) as unknown }));
+          json(res, 200, { events: page, more: rows.length > limit, ack_required: true });
+          return true;
+        }
         const events = drainEvents(deps.db, agent, types, deps.now(), brand)
           .map((e) => ({ ...e, payload: JSON.parse(e.payload) as unknown }));
         json(res, 200, { events });
+        return true;
+      }
+
+      if (req.method === 'POST' && pathname === '/spine/events/ack') {
+        const parsed = await readObject(req, ['ids']);
+        if ('error' in parsed) { json(res, 400, { error: parsed.error }); return true; }
+        const ids = parsed.body.ids;
+        if (!Array.isArray(ids) || ids.length === 0 || ids.length > MAX_ACK_EVENTS || !ids.every((n) => Number.isSafeInteger(n) && n > 0)) {
+          json(res, 400, { error: `ids must be 1 to ${MAX_ACK_EVENTS} event ids` });
+          return true;
+        }
+        const refused = refusedDrainType(policy, eventTypesOf(deps.db, ids as number[]));
+        if (refused !== undefined) return refuse(res, agent, 'drain', refused);
+        json(res, 200, { acked: ackEvents(deps.db, agent, ids as number[], deps.now()) });
         return true;
       }
 
