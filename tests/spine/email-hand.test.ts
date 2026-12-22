@@ -509,9 +509,9 @@ describe('executeProposal with the built-in email hand', () => {
   beforeEach(() => { db = new Database(':memory:'); initializeSchema(db); });
   afterEach(() => db.close());
 
-  function file(over: Partial<{ path: string; body: Record<string, unknown> }> = {}): number {
+  function file(over: Partial<{ path: string; body: Record<string, unknown> }> = {}, action_type = 'rfq_send'): number {
     return insertProposal(db, {
-      agent: 'sourcing', brand_id: 'dearborn-denim', action_type: 'rfq_send',
+      agent: 'sourcing', brand_id: 'dearborn-denim', action_type,
       action_payload: { hand: 'email', method: 'POST', path: '/send', body: BODY, ...over },
       reason: 'RFQ to Carr Textiles',
       evidence: { rfq_id: 'linen-spring27-carr-20260910', intents: 'fi_1,fi_2', vendor: 'Carr Textiles', family: 'linen' },
@@ -543,6 +543,20 @@ describe('executeProposal with the built-in email hand', () => {
     expect(req.evidence.intents).toBe('fi_1,fi_2');
     expect(req.body.to).toEqual(['sales@carrtextiles.example']);
     expect(getProposalById(db, id)!.status).toBe('executed');
+  });
+
+  it('sends only a sourcing request from the sourcing address; every other mail goes from the mailbox', async () => {
+    const sent: Record<string, unknown> = {};
+    for (const action_type of ['rfq_send', 'payroll_bonus_report', 'legal_attorney_email']) {
+      const sendEmail = vi.fn(async () => ({
+        ok: true as const, http_status: 202,
+        body: { ok: true as const, notify: 'n', to: 't', subject: 's', rfq_id: 'r', attachments_sent: 0, attachments_skipped: [], graph_message_id: null },
+      }));
+      const id = file({}, action_type);
+      await executeProposal(db, id, deps(sendEmail));
+      sent[action_type] = (sendEmail.mock.calls[0]![0] as { plainSender?: boolean }).plainSender;
+    }
+    expect(sent).toEqual({ rfq_send: false, payroll_bonus_report: true, legal_attorney_email: true });
   });
 
   it('emits rfq_send_executed so Sourcing wakes on the chain', async () => {
