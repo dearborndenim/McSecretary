@@ -23,6 +23,12 @@ describe('judgeFeed', () => {
     expect(judgeFeed(feed({ expected_every_hours: null }), at(1000), T0).state).toBe('ok'); // status only
   });
 
+  it('a weekly feed is stale a day after its limit, not a week after it', () => {
+    const weekly = feed({ key: 'adp_hours', expected_every_hours: 168 });
+    expect(judgeFeed(weekly, at(191), T0).state).toBe('ok');
+    expect(judgeFeed(weekly, at(193), T0)).toEqual({ state: 'stale', detail: 'last success 193 h ago, expected every 168 h' });
+  });
+
   it('an error with a recent success is ok; with an old or no success it is error', () => {
     const errored = feed({ last_status: 'error', last_error: 'Google Ads API 401' });
     expect(judgeFeed(errored, at(23), T0).state).toBe('ok');

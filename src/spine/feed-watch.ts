@@ -149,7 +149,8 @@ const ms = (iso: string | null): number | null => {
  * - missing: an expected key the hand did not report;
  * - error: last_status `error` and the last success older than expected (or
  *   absent); with no expected interval, judged on the status alone;
- * - stale: expected interval set and now - last success > 2 x expected + 1 h;
+ * - stale: expected interval set and now - last success > 2 x expected + 1 h, or
+ *   > expected + 24 h for a feed expected weekly or less often;
  * - ok otherwise (an error with a recent success is ok).
  */
 export function judgeFeed(
@@ -167,7 +168,7 @@ export function judgeFeed(
   if (exp !== null) {
     const ref = lastOk ?? ms(firstSeenAt) ?? now;
     const age = now - ref;
-    if (age > (2 * exp + 1) * HOUR_MS) {
+    if (age > (exp + (exp >= 168 ? 24 : exp + 1)) * HOUR_MS) {
       const h = Math.round(age / HOUR_MS);
       return {
         state: 'stale',
