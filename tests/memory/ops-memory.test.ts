@@ -924,4 +924,188 @@ describe('Operational Working Memory Spine (Rule 7 Suite)', () => {
     expect((briefStruct.bytes as number)).toBeLessThanOrEqual(WORKING_MEMORY_MAX_BYTES);
     expect(String(briefStruct.markdown)).toContain('Merab handles all VF billing');
   });
+
+  it('regression (Bug 1): queryMemoryContext keeps compound PO/BOL/Invoice/# IDs intact and enforces word boundaries on <=3-char tokens', () => {
+    applyMemoryBatch(db, {
+      actor: 'robert',
+      surface: 'seed',
+      idempotency_key: 'bug1-context-precision',
+      mutations: [
+        {
+          op: 'upsert_thread',
+          thread_id: 'thread:floor-efficiency-and-somax',
+          goal_id: 'goal:2027-profit-500k',
+          title: 'Floor Efficiency & SOMAX Pocket Templates',
+          stage: 'active',
+          impact_usd: 450_000,
+          anchor_sentence: 'SOMAX pocket templates voided; re-auditing stitching SAMs.',
+        },
+        {
+          op: 'upsert_thread',
+          thread_id: 'thread:dearborn-core-restock',
+          goal_id: 'goal:2027-profit-500k',
+          title: 'Dearborn Core Restock & Parras PO 1004',
+          stage: 'cutting',
+          impact_usd: 350_000,
+          anchor_sentence: 'Parras PO 1004 pickup Dec 23.',
+          external_refs: ['PO 1004'],
+        },
+        {
+          op: 'upsert_thread',
+          thread_id: 'thread:ballow-wave1',
+          goal_id: 'goal:2027-profit-500k',
+          title: 'Ballow Wave 1 Poly-Cotton & PFD Dye Wait',
+          stage: 'sampling',
+          impact_usd: 150_000,
+          anchor_sentence: 'Poly-cotton pocketing and stitching check.',
+        },
+        {
+          op: 'upsert_thread',
+          thread_id: 'thread:alake-wave1-launch',
+          goal_id: 'goal:2027-profit-500k',
+          title: 'Alake Wave 1 Sample Sewing & Fabric Arrivals',
+          stage: 'sampling',
+          impact_usd: 120_000,
+          anchor_sentence: 'Tracking Carvico PO 1057 and Linas PO 1053 linen.',
+          external_refs: ['PO 1049', 'PO 1053', 'PO 1057'],
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'policy:purchasing:auto_approve_usd',
+          category: 'policy',
+          value: 2000,
+          value_display: 'Supply trims auto-approved under $2,000',
+          authority_tier: 'robert_direct',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'hold:po_receiver:customer_auto_email',
+          category: 'hold',
+          value: 'frozen',
+          value_display: 'External customer auto-emails frozen',
+          authority_tier: 'robert_direct',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'billing:vf:owner',
+          category: 'hold',
+          value: 'merab',
+          value_display: 'Merab owns all VF shipping papers & QBO invoicing — HANDS OFF',
+          authority_tier: 'robert_direct',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'inventory:fabric:ICH_yards',
+          category: 'inventory',
+          value: 2000,
+          value_display: 'Parras ICH cotton denim: 2,000 yd on hand',
+          authority_tier: 'staff_verified',
+        },
+        {
+          op: 'resolve_item',
+          item_id: 'vf-invoice-1730',
+          entity_ref: 'invoice:1730',
+          status: 'not_mine',
+          resolution_note: 'Merab owns VF billing (#1730)',
+        },
+      ],
+    }, T0);
+
+    // "PO 1053" must NOT leak bare "po" into "pocket", "poly-cotton", "PO 1004", "po_receiver", or "policy:*"!
+    const poOnly = queryMemoryContext(db, 'PO 1053', T0);
+    expect(poOnly.threads.map((t) => t.thread_id)).toEqual(['thread:alake-wave1-launch']);
+    expect(poOnly.facts).toHaveLength(0);
+
+    // "status on PO 1053 and VF #1730?" matches Alake PO 1053 + VF hold + vf-invoice-1730 with zero "pocket"/"poly-cotton"/"policy:*" leaks
+    const combined = queryMemoryContext(db, 'status on PO 1053 and VF #1730?', T0);
+    expect(combined.threads.map((t) => t.thread_id)).toEqual(['thread:alake-wave1-launch']);
+    expect(combined.resolutions.map((r) => r.item_id)).toEqual(['vf-invoice-1730']);
+    expect(combined.facts.map((f) => f.fact_key)).toEqual(['billing:vf:owner']);
+
+    // Short <=3-char token "ICH" matches inventory:fabric:ICH_yards across underscore boundary, NOT "stitching" in Ballow/SOMAX!
+    const ichOnly = queryMemoryContext(db, 'ICH', T0);
+    expect(ichOnly.facts.map((f) => f.fact_key)).toEqual(['inventory:fabric:ICH_yards']);
+    expect(ichOnly.threads).toHaveLength(0);
+  });
+
+  it('regression (Bug 3.1): ingestFeedback does NOT prematurely close multi-PO / multi-clause actions when paying a single PO', () => {
+    applyMemoryBatch(db, {
+      actor: 'robert',
+      surface: 'seed',
+      idempotency_key: 'bug3-multi-po-seed',
+      mutations: [
+        {
+          op: 'upsert_thread',
+          thread_id: 'thread:alake-wave1-launch',
+          goal_id: 'goal:2027-profit-500k',
+          title: 'Alake Wave 1 Launch',
+          brand_id: 'alake',
+          stage: 'sampling',
+          status: 'active',
+          anchor_sentence: '12 Wave 1 samples cut; sewing with Rose from Dec 28.',
+          external_refs: ['PO 1049', 'PO 1053', 'PO 1057'],
+          impact_usd: 120_000,
+        },
+        {
+          op: 'upsert_action',
+          action_id: 'act:alake-wave1-sew-and-receive',
+          thread_id: 'thread:alake-wave1-launch',
+          what: 'Sew 12 already-cut Alake Wave 1 samples with Rose (from Dec 28) & book Sportek PO 1049 / track Carvico PO 1057 & Linas PO 1053 EXW quote',
+          why_important: 'Core Wave 1 launch execution',
+          impact_usd: 120_000,
+          owner_type: 'human_floor',
+          status: 'ready',
+          dedupe_key: 'alake:wave1:sew',
+          source_ref: 'company/now.md',
+        },
+        {
+          op: 'upsert_action',
+          action_id: 'act:pay-sportek-po1049',
+          thread_id: 'thread:alake-wave1-launch',
+          what: 'Pay Sportek proforma invoice for PO 1049',
+          why_important: 'Releases swim lining shipment',
+          impact_usd: 4_200,
+          owner_type: 'robert',
+          status: 'ready',
+          dedupe_key: 'alake:sportek:pay',
+          source_ref: 'company/now.md',
+        },
+      ],
+    }, T0);
+
+    // Paying PO 1053 must record cash:po_1053 + roll milestone into thread story_so_far WITHOUT closing the 3-PO sewing action!
+    const paid1053 = ingestFeedback(db, {
+      quote: 'Paid Linas $3,480 for PO 1053',
+      actor: 'robert',
+      surface: 'terminal',
+      idempotency_key: 'tell-paid-linas-1053',
+    }, T1);
+    expect(paid1053.classification).toBe('completion_or_resolution');
+
+    const bundledAfter1053 = db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:alake-wave1-sew-and-receive'").get() as { status: string };
+    expect(bundledAfter1053.status).toBe('ready');
+
+    const cashFact = db.prepare("SELECT value_display, thread_id FROM ops_facts WHERE fact_key = 'cash:po_1053'").get() as { value_display: string; thread_id: string };
+    expect(cashFact).toEqual({
+      value_display: 'Paid Linas $3,480 for PO 1053',
+      thread_id: 'thread:alake-wave1-launch',
+    });
+
+    const threadAfter1053 = db.prepare("SELECT story_so_far FROM ops_threads WHERE thread_id = 'thread:alake-wave1-launch'").get() as { story_so_far: string };
+    expect(threadAfter1053.story_so_far).toContain('Paid Linas $3,480 for PO 1053');
+
+    // Conversely, paying PO 1049 DOES auto-close the dedicated single-PO action act:pay-sportek-po1049 while STILL keeping the bundled sewing action open!
+    ingestFeedback(db, {
+      quote: 'Paid Sportek $2,190 for PO 1049',
+      actor: 'robert',
+      surface: 'terminal',
+      idempotency_key: 'tell-paid-sportek-1049',
+    }, T2);
+
+    const singleAfter1049 = db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-sportek-po1049'").get() as { status: string };
+    expect(singleAfter1049.status).toBe('done');
+
+    const bundledAfter1049 = db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:alake-wave1-sew-and-receive'").get() as { status: string };
+    expect(bundledAfter1049.status).toBe('ready');
+  });
 });

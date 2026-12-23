@@ -84,13 +84,17 @@ function parseDollarAmount(raw: string): number {
   return num * mult;
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function extractEntityTokens(quote: string, entityRefs?: string[]): string[] {
   const out = new Set<string>();
   for (const r of entityRefs ?? []) {
     if (typeof r === 'string' && r.trim()) out.add(r.trim());
   }
   const patterns = [
-    /\bPO[- ]?\d{3,8}\b/gi,
+    /\b(?:PO|BOL|INV|INVOICE)[- #]?\d{2,8}\b/gi,
     /#\d{3,7}\b/g,
     /\b[A-Z]{2,5}-WO-[A-Z0-9-]+\b/gi,
     /\bthread:[a-z0-9_:-]+\b/gi,
@@ -103,6 +107,56 @@ function extractEntityTokens(quote: string, entityRefs?: string[]): string[] {
     }
   }
   return Array.from(out);
+}
+
+/** Canonicalizes an order/PO/BOL/invoice/WO token (e.g. "PO 1053" / "po:1053" -> "po:1053") or returns null. */
+function canonicalOrderEntity(tok: string): string | null {
+  const t = tok.trim();
+  const cmp = /^(po|bol|inv|invoice)[- #:_]*(\d{2,8})$/i.exec(t);
+  if (cmp) {
+    const p = cmp[1]!.toLowerCase().startsWith('inv') ? 'inv' : cmp[1]!.toLowerCase();
+    return `${p}:${cmp[2]}`;
+  }
+  const hash = /^#(\d{3,7})$/.exec(t);
+  if (hash) return `#${hash[1]}`;
+  const wo = /^([a-z]{2,5}-wo-[a-z0-9-]+)$/i.exec(t);
+  if (wo) return wo[1]!.toLowerCase();
+  return null;
+}
+
+/** Extracts all distinct canonical order/PO/BOL/invoice/WO entities mentioned in a free-text description. */
+function extractDistinctOrderEntities(text: string): string[] {
+  const set = new Set<string>();
+  for (const m of text.matchAll(/\b(po|bol|inv|invoice)[- #:_]*(\d{2,8})\b/gi)) {
+    const p = m[1]!.toLowerCase().startsWith('inv') ? 'inv' : m[1]!.toLowerCase();
+    set.add(`${p}:${m[2]}`);
+  }
+  for (const m of text.matchAll(/#(\d{3,7})\b/g)) {
+    set.add(`#${m[1]}`);
+  }
+  for (const m of text.matchAll(/\b([a-z]{2,5}-wo-[a-z0-9-]+)\b/gi)) {
+    set.add(m[1]!.toLowerCase());
+  }
+  return Array.from(set);
+}
+
+/** Boundary-safe regex for matching an extracted entity token against text/IDs. */
+function buildEntityTokenRegex(tok: string): RegExp {
+  const cmp = /^(po|bol|inv|invoice)[- #:_]*(\d{2,8})$/i.exec(tok.trim());
+  if (cmp) {
+    const p = cmp[1]!.toLowerCase();
+    const digits = escapeRegExp(cmp[2]!);
+    if (p.startsWith('inv')) {
+      return new RegExp(`(?:(?:#${digits})|(?:(?:^|[^a-z0-9])inv(?:oice)?[- #:_]*${digits}))(?:$|[^a-z0-9])`, 'i');
+    }
+    return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(p)}[- #:_]*${digits}(?:$|[^a-z0-9])`, 'i');
+  }
+  const hash = /^#(\d{3,7})$/.exec(tok.trim());
+  if (hash) {
+    const digits = escapeRegExp(hash[1]!);
+    return new RegExp(`(?:(?:#${digits})|(?:(?:^|[^a-z0-9])(?:inv(?:oice)?|order|card|id|qbo)[- #:_]*${digits}))(?:$|[^a-z0-9])`, 'i');
+  }
+  return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(tok.trim().toLowerCase())}(?:$|[^a-z0-9])`, 'i');
 }
 
 function findMatchingGoal(db: Database.Database, targetRaw: string): OpsGoalRow | undefined {
@@ -136,12 +190,8 @@ function findMatchingThread(
   ).all() as OpsThreadRow[];
 
   for (const tok of entityTokens) {
-    const low = tok.toLowerCase();
-    const digits = low.startsWith('po') ? low.replace(/\D/g, '') : '';
-    const hit = threads.find((t) => {
-      const hay = `${t.thread_id} ${t.title} ${t.external_refs_json} ${t.story_so_far}`.toLowerCase();
-      return hay.includes(low) || (digits.length >= 3 && (hay.includes(`po ${digits}`) || hay.includes(`po${digits}`) || hay.includes(`po:${digits}`)));
-    });
+    const re = buildEntityTokenRegex(tok);
+    const hit = threads.find((t) => re.test(`${t.thread_id} ${t.title} ${t.external_refs_json} ${t.story_so_far}`));
     if (hit) return hit;
   }
 
@@ -162,6 +212,13 @@ function findMatchingThread(
   return best?.thread;
 }
 
+/**
+ * Finds open actions that should be auto-closed by a completion quote.
+ * Guard against premature closure of multi-item actions:
+ * - An action matches directly if an entity token hits `action_id`, `dedupe_key`, or `source_ref` (when single-entity).
+ * - Otherwise, an order/PO/invoice token in `action.what` matches ONLY when it is the SOLE distinct order/PO/invoice
+ *   entity in `action.what` AND `action.what` does not bundle unrelated production tasks (e.g. "Sew 12 samples & ...").
+ */
 function findMatchingOpenActions(
   db: Database.Database,
   quote: string,
@@ -180,19 +237,43 @@ function findMatchingOpenActions(
     if (qHits.length > 0) return qHits;
   }
 
-  const tokenMatches = open.filter((a) => {
-    const hay = `${a.action_id} ${a.dedupe_key ?? ''} ${a.source_ref} ${a.thread_id} ${a.what}`.toLowerCase();
-    return entityTokens.some((tok) => {
-      const low = tok.toLowerCase();
-      const digits = low.startsWith('po') ? low.replace(/\D/g, '') : '';
-      return hay.includes(low) || (digits.length >= 3 && (hay.includes(`po ${digits}`) || hay.includes(`po${digits}`)));
+  const isPaymentOrWireOnly = /\b(?:paid|wired|transferred|funded)\b/i.test(quote) && !/\bsew/i.test(quote);
+
+  if (entityTokens.length > 0) {
+    const tokenMatches = open.filter((a) => {
+      const idFields = `${a.action_id} ${a.dedupe_key ?? ''} ${a.source_ref}`;
+      const idEntities = extractDistinctOrderEntities(idFields);
+      const whatEntities = extractDistinctOrderEntities(a.what);
+      const bundlesSewingWithOtherWork = isPaymentOrWireOnly && /\bsew\b.+\s(?:&|and|\/)\s/i.test(a.what);
+
+      return entityTokens.some((tok) => {
+        const low = tok.trim().toLowerCase();
+        if (a.action_id.toLowerCase() === low || (a.dedupe_key ?? '').toLowerCase() === low || a.source_ref.toLowerCase() === low) {
+          return true;
+        }
+        const re = buildEntityTokenRegex(tok);
+        // Direct match on action_id / dedupe_key / source_ref (when not bundling multiple order IDs)
+        if (re.test(idFields) && idEntities.length <= 1) {
+          return true;
+        }
+        // Match on action.what ONLY if this entity is the sole distinct PO/order/invoice in action.what
+        const canon = canonicalOrderEntity(tok);
+        if (canon) {
+          return !bundlesSewingWithOtherWork && whatEntities.length === 1 && whatEntities[0] === canon;
+        }
+        return false;
+      });
     });
-  });
-  if (tokenMatches.length > 0) return tokenMatches;
+    // If specific order/entity tokens were named in the quote, never fall through to fuzzy word-overlap
+    // that would accidentally close a multi-PO action on the same thread!
+    return tokenMatches;
+  }
 
   if (hintThreadId) {
-    const threadActions = open.filter((a) => a.thread_id === hintThreadId);
-    if (threadActions.length === 1) return threadActions;
+    const threadActions = open.filter((a) => a.thread_id === hintThreadId && extractDistinctOrderEntities(a.what).length <= 1);
+    if (threadActions.length === 1 && /^(?:done|completed|resolved|closed|dropped|not\s+mine)\b/i.test(quote)) {
+      return threadActions;
+    }
   }
 
   const words = quote
@@ -202,6 +283,7 @@ function findMatchingOpenActions(
   if (words.length === 0) return [];
 
   const scored = open
+    .filter((a) => extractDistinctOrderEntities(a.what).length <= 1)
     .map((a) => {
       const hay = `${a.action_id} ${a.thread_id} ${a.what} ${a.why_important} ${a.dedupe_key ?? ''}`.toLowerCase();
       const hits = words.filter((w) => hay.includes(w)).length;
@@ -481,18 +563,20 @@ export function ingestFeedback(
           ttl_days: 90,
         });
       } else {
-        for (const ref of req.entity_refs ?? []) {
-          if (ref.trim()) {
-            mutations.push({
-              op: 'resolve_item',
-              item_id: ref.trim(),
-              entity_ref: ref.trim(),
-              status: resStatus,
-              resolution_note: quote,
-            });
+        if (donePrefix) {
+          for (const ref of req.entity_refs ?? []) {
+            if (ref.trim() && ref.trim() !== req.hint_thread_id) {
+              mutations.push({
+                op: 'resolve_item',
+                item_id: ref.trim(),
+                entity_ref: ref.trim(),
+                status: resStatus,
+                resolution_note: quote,
+              });
+            }
           }
         }
-        if ((req.entity_refs ?? []).length === 0 && matchedActions.length > 0) {
+        if (matchedActions.length > 0) {
           const primary = matchedActions[0]!;
           mutations.push({
             op: 'resolve_item',
@@ -505,8 +589,8 @@ export function ingestFeedback(
         }
       }
 
-      if (paidMatch || alreadyVerb) {
-        const matchedThread = findMatchingThread(db, quote, req.hint_thread_id, entityTokens);
+      const matchedThread = findMatchingThread(db, quote, req.hint_thread_id, entityTokens);
+      if (paidMatch || alreadyVerb || shortCompletion) {
         const cat: FactCategory = paidMatch ? 'cash' : 'order_state';
         const keySlug = entityTokens[0] ? slugify(entityTokens[0], 28) : slugify(quote, 28);
         mutations.push({
@@ -521,17 +605,17 @@ export function ingestFeedback(
           thread_id: matchedThread?.thread_id ?? null,
           ttl_days: 30,
         });
-        if (matchedThread && matchedActions.length === 0) {
-          const existingDeltas = (() => {
-            try { return JSON.parse(matchedThread.recent_deltas_json) as string[]; } catch { return []; }
-          })();
-          mutations.push({
-            op: 'upsert_thread',
-            thread_id: matchedThread.thread_id,
-            recent_deltas: [...existingDeltas, `[${nowIso.slice(0, 10)}] ${quote}`].slice(-2),
-            verbatim_quote: quote,
-          });
-        }
+      }
+      if (matchedThread && matchedActions.length === 0) {
+        const existingDeltas = (() => {
+          try { return JSON.parse(matchedThread.recent_deltas_json) as string[]; } catch { return []; }
+        })();
+        mutations.push({
+          op: 'upsert_thread',
+          thread_id: matchedThread.thread_id,
+          recent_deltas: [...existingDeltas, `[${nowIso.slice(0, 10)}] ${quote}`].slice(-2),
+          verbatim_quote: quote,
+        });
       }
 
       receiptSummary = matchedActions.length > 0

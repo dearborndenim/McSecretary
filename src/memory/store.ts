@@ -1345,37 +1345,115 @@ export interface MemoryContextPayload {
   summary_markdown: string;
 }
 
+const CONTEXT_STOPWORDS: ReadonlySet<string> = new Set([
+  'po', 'pos', 'bol', 'bols', 'inv', 'invoice', 'invoices', 'wo', 'wos',
+  'act', 'action', 'actions', 'thread', 'threads', 'goal', 'goals', 'init',
+  'status', 'what', 'whats', 'where', 'when', 'who', 'how', 'why', 'which',
+  'on', 'in', 'at', 'to', 'for', 'of', 'by', 'with', 'from', 'about', 'into', 'over', 'after', 'before',
+  'and', 'or', 'the', 'is', 'are', 'was', 'were', 'be', 'been', 'do', 'does', 'did', 'has', 'have', 'had',
+  'any', 'all', 'our', 'can', 'check', 'show', 'get', 'tell', 'update', 'latest', 'current', 'open',
+]);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Parses a natural-language or identifier query into strict token matchers:
+ * - Consumes compound IDs (`PO 1053`, `PO1053`, `BOL 8842`, `INV-1730`, `Invoice #1730`, `#1730`, `LR-WO-...`, `thread:...`)
+ *   as intact unit matchers before splitting free words, so `"PO 1053"` never leaks bare `"po"` to match `"pocket"`,
+ *   `"poly-cotton"`, `"PO 1004"`, or `"policy:*"`.
+ * - Filters prefix/query stopwords (`po`, `bol`, `inv`, `invoice`, `wo`, `status`, `on`, `and`, `for`, `the`, ...).
+ * - Matches short <= 3-char tokens (`vf`, `ich`, `cst`, `aac`) and pure numbers on alphanumeric boundaries
+ *   (`(?:^|[^a-z0-9])...(?:$|[^a-z0-9])`, treating `_`, `:`, `-` as boundaries).
+ */
+export function buildContextMatchers(rawQuery: string): Array<(haystack: string) => boolean> {
+  const matchers: Array<(haystack: string) => boolean> = [];
+  const seenKeys = new Set<string>();
+  let remaining = rawQuery;
+
+  const addRegex = (key: string, re: RegExp) => {
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    matchers.push((hay) => re.test(hay));
+  };
+
+  // 1. Work orders like LR-WO-261214-001
+  remaining = remaining.replace(/\b([a-z]{2,5}-wo-[a-z0-9-]+)\b/gi, (full) => {
+    const low = full.toLowerCase();
+    addRegex(`wo:${low}`, new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(low)}(?:$|[^a-z0-9])`, 'i'));
+    return ' ';
+  });
+
+  // 2. Colon-prefixed IDs like thread:alake-wave1, act:foo, goal:bar, board:q2, po:1053, invoice:1730
+  remaining = remaining.replace(/\b(thread|act|goal|init|board|po|bol|inv|invoice):([a-z0-9_:-]+)\b/gi, (full, prefixRaw: string, restRaw: string) => {
+    const prefix = prefixRaw.toLowerCase();
+    const rest = restRaw.toLowerCase();
+    if ((prefix === 'po' || prefix === 'bol' || prefix === 'inv' || prefix === 'invoice' || prefix === 'wo') && /^\d{2,8}$/.test(rest)) {
+      const pPat = prefix.startsWith('inv') ? 'inv(?:oice)?' : escapeRegExp(prefix);
+      addRegex(`cmp:${prefix}:${rest}`, new RegExp(`(?:^|[^a-z0-9])${pPat}[- #:_]*${escapeRegExp(rest)}(?:$|[^a-z0-9])`, 'i'));
+    } else {
+      const low = full.toLowerCase();
+      addRegex(`id:${low}`, new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(low)}(?:$|[^a-z0-9])`, 'i'));
+    }
+    return ' ';
+  });
+
+  // 3. Compound ID phrases like "PO 1053", "PO-1053", "PO1053", "BOL 8842", "Invoice #1730", "INV-1730", "WO 441"
+  remaining = remaining.replace(/\b(po|bol|inv|invoice|wo)[- #:_]*(\d{2,8})\b/gi, (_full, prefixRaw: string, digits: string) => {
+    const prefix = prefixRaw.toLowerCase();
+    if (prefix.startsWith('inv')) {
+      addRegex(
+        `cmp:inv:${digits}`,
+        new RegExp(`(?:(?:#${escapeRegExp(digits)})|(?:(?:^|[^a-z0-9])inv(?:oice)?[- #:_]*${escapeRegExp(digits)}))(?:$|[^a-z0-9])`, 'i'),
+      );
+    } else {
+      addRegex(
+        `cmp:${prefix}:${digits}`,
+        new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(prefix)}[- #:_]*${escapeRegExp(digits)}(?:$|[^a-z0-9])`, 'i'),
+      );
+    }
+    return ' ';
+  });
+
+  // 4. Bare hash numbers like "#1730"
+  remaining = remaining.replace(/#(\d{3,7})\b/g, (_full, digits: string) => {
+    addRegex(
+      `hash:${digits}`,
+      new RegExp(`(?:(?:#${escapeRegExp(digits)})|(?:(?:^|[^a-z0-9])(?:inv(?:oice)?|order|card|id|qbo)[- #:_]*${escapeRegExp(digits)}))(?:$|[^a-z0-9])`, 'i'),
+    );
+    return ' ';
+  });
+
+  // 5. Remaining free words
+  const freeTokens = remaining
+    .toLowerCase()
+    .split(/[\s,;|?!/()[\]{}"']+/)
+    .map((t) => t.replace(/^[^a-z0-9#:-]+|[^a-z0-9#:-]+$/g, ''))
+    .filter((t) => t.length >= 2 && !CONTEXT_STOPWORDS.has(t));
+
+  for (const tok of freeTokens) {
+    if (matchers.length >= 12) break;
+    if (tok.length <= 3 || /^\d+$/.test(tok)) {
+      addRegex(`short:${tok}`, new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(tok)}(?:$|[^a-z0-9])`, 'i'));
+    } else {
+      addRegex(`word:${tok}`, new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(tok)}`, 'i'));
+    }
+  }
+
+  return matchers;
+}
+
 export function queryMemoryContext(db: Database.Database, rawQuery: string, _nowIso?: string): MemoryContextPayload {
   const rev = getCurrentRev(db);
   const q = rawQuery.trim();
-  const tokens = Array.from(new Set(
-    q.toLowerCase()
-      .split(/[\s,;|]+/)
-      .map((t) => t.replace(/^[^a-z0-9#:-]+|[^a-z0-9#:-]+$/g, ''))
-      .filter((t) => t.length >= 2),
-  )).slice(0, 8);
+  const matchers = buildContextMatchers(q);
 
-  if (tokens.length === 0) {
+  if (matchers.length === 0) {
     return { ok: true, rev, q, goals: [], threads: [], actions: [], facts: [], resolutions: [], summary_markdown: 'No search terms supplied.' };
   }
 
-  // Also include normalized numeric forms for PO / invoice tokens (e.g. "PO 1053" / "PO1053" -> "1053")
-  const expanded = new Set<string>(tokens);
-  const poMatches = q.match(/\bpo[- ]?(\d{3,8})\b/gi) ?? [];
-  for (const pm of poMatches) {
-    const digits = pm.replace(/\D/g, '');
-    if (digits) {
-      expanded.add(digits);
-      expanded.add(`po ${digits}`);
-      expanded.add(`po${digits}`);
-    }
-  }
-  const searchTerms = Array.from(expanded).slice(0, 12);
-
-  const matchesAny = (haystack: string): boolean => {
-    const lower = haystack.toLowerCase();
-    return searchTerms.some((term) => lower.includes(term));
-  };
+  const matchesAny = (haystack: string): boolean => matchers.some((fn) => fn(haystack));
 
   const allGoals = db.prepare("SELECT * FROM ops_goals WHERE status <> 'dropped' ORDER BY priority_weight DESC").all() as OpsGoalRow[];
   const goals = allGoals.filter((g) => matchesAny(`${g.goal_id} ${g.title} ${g.brand_id} ${g.target_metric}`));
