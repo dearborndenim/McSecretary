@@ -239,4 +239,29 @@ describe('buildSpine', () => {
     expect(bot.sent[0]!.text).toMatch(/finance/);
     expect(getProposalById(db, id)!.agent).toBe('finance');
   });
+
+  it('SPINE_TELEGRAM_CARDS=off suppresses Telegram approval cards and queues pending proposals silently in ops_actions', async () => {
+    const s = buildSpine({
+      db,
+      transport: bot,
+      now: () => NOW,
+      env: { SPINE_TELEGRAM_CARDS: 'off' },
+      brandsDir: BRANDS,
+      agentKeys: new Map(),
+      fetch: async () => new Response('{}'),
+    });
+    const r = await s.file(input({ action_type: 'creative_request', reason: 'Launch Ballow lookbook', cost_usd: 150 }));
+    expect(r.routed).toBe('card');
+    // Zero Telegram cards or messages sent to Robert's chat!
+    expect(bot.sent).toHaveLength(0);
+    // Recorded cleanly in Operational Memory ops_actions instead!
+    const act = db.prepare('SELECT action_id, status, owner_type, impact_usd, source_ref FROM ops_actions WHERE action_id = ?').get(`act:spine-proposal-${r.id}`) as Record<string, unknown>;
+    expect(act).toEqual({
+      action_id: `act:spine-proposal-${r.id}`,
+      status: 'needs_robert',
+      owner_type: 'robert',
+      impact_usd: 150,
+      source_ref: `proposal:${r.id}`,
+    });
+  });
 });

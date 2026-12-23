@@ -1923,7 +1923,9 @@ async function main() {
     db,
     transport: createTelegramTransport(bot.api),
     now: () => new Date().toISOString(),
-    env: process.env,
+    // Robert (2026-12-01 & 2026-12-22): Telegram approval cards are OFF by default;
+    // gated proposals queue silently into Operational Memory (ops_actions) unless SPINE_TELEGRAM_CARDS=on.
+    env: { SPINE_TELEGRAM_CARDS: 'off', ...process.env },
     brandsDir: config.spine.brandsDir,
     agentKeys,
     agentPolicy,

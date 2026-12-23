@@ -22,6 +22,7 @@ import { makeWaker, parseWakeHooks } from './wake-hooks.js';
 import { spineFilesDir } from './files.js';
 import { createGrokActionHandler } from '../staff/grok-action.js';
 import { getCatalogue } from '../staff/catalogue.js';
+import { applyMemoryBatch } from '../memory/store.js';
 
 export interface SpineBuildDeps {
   db: Database.Database;
@@ -73,13 +74,76 @@ export function buildSpine(d: SpineBuildDeps) {
   });
   const replyTo = (chatId: string) => async (text: string) => { await d.transport.sendText(chatId, text); };
 
+  const telegramCardsOff = (d.env.SPINE_TELEGRAM_CARDS ?? '').trim().toLowerCase() === 'off';
+
   const file = (input: ProposalInput, opts: { dedupe?: DedupeMode } = {}) => fileProposal(d.db, input, {
     now: d.now,
     execute,
     silentBudgetUsd: (brandId) => loadBrand(brandId).silent_budget_usd,
-    report: async (text) => { await d.transport.sendText(chatFor(input.brand_id), text); },
+    report: async (text) => {
+      if (telegramCardsOff) return;
+      await d.transport.sendText(chatFor(input.brand_id), text);
+    },
     sendCard: async (id) => {
       const p = getProposalById(d.db, id)!;
+      if (telegramCardsOff) {
+        try {
+          const nowIso = d.now();
+          const hasGoal = d.db.prepare('SELECT goal_id FROM ops_goals WHERE status = ? ORDER BY priority_weight DESC LIMIT 1').get('active') as { goal_id: string } | undefined;
+          const goalId = hasGoal?.goal_id ?? 'goal:2027-profit-500k';
+          const mutations: Array<Record<string, unknown>> = [];
+          if (!hasGoal) {
+            mutations.push({
+              op: 'upsert_goal',
+              goal_id: goalId,
+              kind: 'north_star',
+              title: '$500k 2027 Net Operating Profit',
+              target_metric: '$500k net profit in 2027 ($50k cash floor)',
+              annual_impact_usd: 500000,
+              owner_seat: 'robert',
+              brand_id: 'all',
+              status: 'active',
+              priority_weight: 2.0,
+            });
+          }
+          mutations.push(
+            {
+              op: 'upsert_thread',
+              thread_id: 'thread:spine-pending-proposals',
+              goal_id: goalId,
+              title: 'Gated Spine Proposals (Silent Queue — Telegram Cards Off)',
+              brand_id: p.brand_id,
+              owner_seat: 'robert',
+              stage: 'awaiting_decision',
+              status: 'active',
+              anchor_sentence: 'Owner-gated spine proposals queued silently without Telegram approval cards.',
+              external_refs: [`proposal:${p.id}`, `agent:${p.agent}`, `brand:${p.brand_id}`],
+              impact_usd: p.cost_usd || 0,
+            },
+            {
+              op: 'upsert_action',
+              action_id: `act:spine-proposal-${p.id}`,
+              thread_id: 'thread:spine-pending-proposals',
+              what: `[Spine #${p.id}] ${p.agent} ${p.action_type}: ${(p.reason || '').replace(/\s+/g, ' ').trim().slice(0, 110)}`,
+              why_important: `Gated proposal ($${(p.cost_usd || 0).toFixed(2)}, level_required=${p.level_required}) held silently because Telegram approval cards are off.`,
+              impact_usd: p.cost_usd || 0,
+              owner_type: 'robert',
+              status: 'needs_robert',
+              dedupe_key: `spine:proposal:${p.id}`,
+              source_ref: `proposal:${p.id}`,
+            },
+          );
+          applyMemoryBatch(d.db, {
+            actor: `spine:${p.agent}`,
+            surface: 'spine_api',
+            idempotency_key: `spine-card-suppressed-${p.id}`,
+            mutations: mutations as unknown as Parameters<typeof applyMemoryBatch>[1]['mutations'],
+          }, nowIso);
+        } catch (err) {
+          console.error('spine: failed to mirror suppressed card to ops_actions', id, err);
+        }
+        return { chatId: 'suppressed', messageId: 0 };
+      }
       const chatId = chatFor(p.brand_id);
       const sent = await d.transport.sendCard(chatId, renderProposalCard(p, getUserById(d.db, p.agent) !== undefined), id);
       return { chatId, messageId: sent.message_id };
