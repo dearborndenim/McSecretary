@@ -64,8 +64,10 @@ describe('parseAgentPolicy', () => {
     expect(p.get('grok-task')).toEqual({
       propose: null,
       events: { post_types: ['grok_task_*'], drain_types: [], source_hand: 'self' },
-      hands_proxy: false, outcomes: false, brands: false, runs: false, files: false, inbox_sweep_log: false, admin_read: false, os_snapshot: false, hands_read: [], rate: null,
+      hands_proxy: false, outcomes: false, brands: false, runs: false, files: false, inbox_sweep_log: false, admin_read: false, os_snapshot: false, memory_write: false, hands_read: [], rate: null,
     });
+    expect(parseAgentPolicy('{"runner":{"memory_write":true}}', ['runner']).get('runner')!.memory_write).toBe(true);
+    expect(() => parseAgentPolicy('{"runner":{"memory_write":"yes"}}', ['runner'])).toThrow(/memory_write must be a boolean/);
   });
 });
 

@@ -35,6 +35,11 @@ import {
   ackOsCommand, countOsSnapshotsSince, listUnackedOsCommands, OS_ACK_RESULT_MAX, OS_SNAPSHOT_MAX_BYTES, OS_SNAPSHOTS_PER_HOUR,
   parseOsSnapshot, recordOsContact, storeOsSnapshot,
 } from './os-store.js';
+import { compileWorkingMemory } from '../memory/compiler.js';
+import { runMemoryGc } from '../memory/gc.js';
+import { ingestFeedback } from '../memory/intake.js';
+import type { AuthorityTier } from '../memory/schema.js';
+import { applyMemoryBatch, getMemoryChanges, getMemoryRules, queryMemoryContext } from '../memory/store.js';
 import { listTrustRowsForAgent, promoteTrust, getTrustRow, TRUST_WILDCARD } from '../db/trust-queries.js';
 import type { Routed } from './router.js';
 import type { OutcomeInput, ProposalInput, RunIndexInput, SpineEventInput, TrustLevel } from './types.js';
@@ -716,6 +721,200 @@ export function createSpineRouter(deps: SpineRouterDeps) {
       if (req.method === 'GET' && pathname === '/spine/trust') {
         json(res, 200, { rows: listTrustRowsForAgent(deps.db, agent) });
         return true;
+      }
+
+      // Operational Working Memory (/spine/memory/*):
+      // - All authenticated spine keys may call GET routes.
+      // - POST routes allowed for unrestricted keys (policy === null), os_snapshot: true,
+      //   memory_write: true, and grok-* keys (with actor/tier clamping on Grok bot keys).
+      if (pathname.startsWith('/spine/memory/')) {
+        if (req.method === 'GET' && pathname === '/spine/memory/briefing') {
+          const now = deps.now();
+          const compiled = compileWorkingMemory(deps.db, now);
+          json(res, 200, {
+            ok: true,
+            rev: compiled.stats.rev,
+            current_rev: compiled.stats.rev,
+            generated_at: now,
+            bytes: compiled.bytes,
+            stats: compiled.stats,
+            markdown: compiled.markdown,
+            briefing_markdown: compiled.markdown,
+          });
+          return true;
+        }
+        if (req.method === 'GET' && pathname === '/spine/memory/rules') {
+          json(res, 200, getMemoryRules(deps.db, deps.now()));
+          return true;
+        }
+        if (req.method === 'GET' && pathname === '/spine/memory/context') {
+          const q = (params.get('q') ?? '').trim();
+          if (!q) { json(res, 400, { error: 'q= is required' }); return true; }
+          json(res, 200, queryMemoryContext(deps.db, q, deps.now()));
+          return true;
+        }
+        if (req.method === 'GET' && pathname === '/spine/memory/changes') {
+          const rawSince = params.get('since_rev');
+          let sinceRev = 0;
+          if (rawSince !== null) {
+            if (!/^\d+$/.test(rawSince)) {
+              json(res, 400, { error: 'since_rev must be a non-negative integer' });
+              return true;
+            }
+            sinceRev = Number(rawSince);
+          }
+          json(res, 200, getMemoryChanges(deps.db, sinceRev));
+          return true;
+        }
+
+        if (req.method === 'POST' && (pathname === '/spine/memory/batch' || pathname === '/spine/memory/intake' || pathname === '/spine/memory/gc')) {
+          const isGrokKey = agent.startsWith('grok-');
+          const mayWrite = policy === null
+            || policy.os_snapshot === true
+            || policy.memory_write === true
+            || isGrokKey;
+          if (!mayWrite) {
+            return refuse(res, agent, 'write', 'memory');
+          }
+
+          // Trusted Mac-mini bridge keys (unrestricted, os_snapshot, explicit memory_write, or grok-inbox with admin_read)
+          // may pass explicit actor; Grok cloud bot keys are clamped to bot:<agent> and capped in authority_tier.
+          const isTrustedBridge = policy === null
+            || policy.os_snapshot === true
+            || policy.memory_write === true
+            || (agent === 'grok-inbox' && policy.admin_read === true);
+          const clampGrokBot = isGrokKey && !isTrustedBridge;
+
+          if (pathname === '/spine/memory/gc') {
+            json(res, 200, runMemoryGc(deps.db, deps.now()));
+            return true;
+          }
+
+          if (pathname === '/spine/memory/batch') {
+            const parsed = await readObject(req, ['idempotency_key', 'mutations']);
+            if ('error' in parsed) { json(res, 400, { error: parsed.error }); return true; }
+            const { body } = parsed;
+            if (typeof body.idempotency_key !== 'string' || !body.idempotency_key.trim()) {
+              json(res, 400, { error: 'idempotency_key must be a non-empty string' });
+              return true;
+            }
+            if (!Array.isArray(body.mutations)) {
+              json(res, 400, { error: 'mutations must be an array' });
+              return true;
+            }
+
+            const requestedActor = typeof body.actor === 'string' && body.actor.trim() ? body.actor.trim() : agent;
+            const actor = clampGrokBot ? `bot:${agent}` : requestedActor;
+            const maxTier: AuthorityTier | undefined = clampGrokBot
+              ? (agent === 'grok-frank' || agent === 'grok-chip' ? 'staff_verified' : 'agent_inferred')
+              : (actor.startsWith('bot:') ? (actor === 'bot:grok-frank' || actor === 'bot:grok-chip' || actor === 'bot:frank' || actor === 'bot:chip' ? 'staff_verified' : 'agent_inferred') : undefined);
+            const surface = typeof body.surface === 'string' && body.surface.trim() ? body.surface.trim() : 'spine_api';
+
+            let result;
+            try {
+              result = applyMemoryBatch(deps.db, {
+                actor,
+                surface,
+                idempotency_key: body.idempotency_key.trim(),
+                mutations: body.mutations as Array<Record<string, unknown>>,
+                max_authority_tier: maxTier,
+              }, deps.now());
+            } catch (err) {
+              json(res, 400, { error: err instanceof Error ? err.message : 'Invalid batch' });
+              return true;
+            }
+
+            for (const evId of result.spine_event_ids) {
+              deps.wake?.('grok_task_chief', evId);
+            }
+
+            const shieldConflict = result.conflicts.find((c) => c.kind === 'authority_shield');
+            if (shieldConflict && (body.mutations.length === 1 || result.applied === 0)) {
+              json(res, 409, {
+                ok: false,
+                error: shieldConflict.message,
+                rev: result.rev,
+                current_rev: result.rev,
+                applied: result.applied,
+                overrides: result.overrides,
+                conflicts: result.conflicts,
+              });
+              return true;
+            }
+
+            json(res, 200, {
+              ok: true,
+              duplicate: result.duplicate,
+              rev: result.rev,
+              current_rev: result.rev,
+              applied: result.applied,
+              overrides: result.overrides,
+              conflicts: result.conflicts,
+              briefing_markdown: result.briefing_markdown,
+            });
+            return true;
+          }
+
+          if (pathname === '/spine/memory/intake') {
+            const parsed = await readObject(req, ['quote']);
+            if ('error' in parsed) { json(res, 400, { error: parsed.error }); return true; }
+            const { body } = parsed;
+            if (typeof body.quote !== 'string' || !body.quote.trim()) {
+              json(res, 400, { error: 'quote must be a non-empty string' });
+              return true;
+            }
+            if (body.hint_thread_id !== undefined && body.hint_thread_id !== null && typeof body.hint_thread_id !== 'string') {
+              json(res, 400, { error: 'hint_thread_id must be a string' });
+              return true;
+            }
+            if (body.entity_refs !== undefined && (!Array.isArray(body.entity_refs) || !body.entity_refs.every((x) => typeof x === 'string'))) {
+              json(res, 400, { error: 'entity_refs must be an array of strings' });
+              return true;
+            }
+
+            const requestedActor = typeof body.actor === 'string' && body.actor.trim() ? body.actor.trim() : (isTrustedBridge ? 'robert' : `bot:${agent}`);
+            const actor = clampGrokBot ? `bot:${agent}` : requestedActor;
+            const maxTier: AuthorityTier | undefined = clampGrokBot
+              ? (agent === 'grok-frank' || agent === 'grok-chip' ? 'staff_verified' : 'agent_inferred')
+              : (actor.startsWith('bot:') ? (actor === 'bot:grok-frank' || actor === 'bot:grok-chip' || actor === 'bot:frank' || actor === 'bot:chip' ? 'staff_verified' : 'agent_inferred') : undefined);
+            const surface = typeof body.surface === 'string' && body.surface.trim() ? body.surface.trim() : 'spine_intake';
+            const idemKey = typeof body.idempotency_key === 'string' && body.idempotency_key.trim() ? body.idempotency_key.trim() : undefined;
+
+            const result = ingestFeedback(deps.db, {
+              quote: body.quote,
+              actor,
+              surface,
+              hint_thread_id: typeof body.hint_thread_id === 'string' ? body.hint_thread_id : undefined,
+              entity_refs: Array.isArray(body.entity_refs) ? (body.entity_refs as string[]) : undefined,
+              idempotency_key: idemKey,
+              max_authority_tier: maxTier,
+            }, deps.now());
+
+            for (const evId of result.spine_event_ids) {
+              deps.wake?.('grok_task_chief', evId);
+            }
+
+            const shieldConflict = result.conflicts.find((c) => c.kind === 'authority_shield');
+            if (shieldConflict && result.mutations_applied === 0) {
+              json(res, 409, {
+                ...result,
+                ok: false,
+                error: shieldConflict.message,
+              });
+              return true;
+            }
+
+            json(res, 200, result);
+            return true;
+          }
+        }
+
+        if (pathname === '/spine/memory/briefing' || pathname === '/spine/memory/rules' || pathname === '/spine/memory/context'
+          || pathname === '/spine/memory/changes' || pathname === '/spine/memory/batch' || pathname === '/spine/memory/intake'
+          || pathname === '/spine/memory/gc') {
+          json(res, 405, { error: 'Method not allowed' });
+          return true;
+        }
       }
 
       // Feed watch state (contract C2): any agent key, restricted or not, like

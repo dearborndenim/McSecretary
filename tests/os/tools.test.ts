@@ -247,14 +247,16 @@ function ackAll(d: Database.Database) {
 }
 
 describe('os_fact', () => {
-  it('stores the trimmed text; refuses empty, over 1500 or an extra key', () => {
+  it('stores the trimmed text with optional ref; refuses empty, over 1500 or an extra key', () => {
     structured(callOsTool(db, 'os_fact', { text: '  Somax quote is $18.5k  ' }, NOW, CALLER));
     expect(db.prepare('SELECT verb, ref, text FROM os_commands').get()).toEqual({ verb: 'fact', ref: '', text: 'Somax quote is $18.5k' });
     errorText(callOsTool(db, 'os_fact', { text: '   ' }, NOW, CALLER));
     errorText(callOsTool(db, 'os_fact', { text: 'x'.repeat(1501) }, NOW, CALLER));
-    errorText(callOsTool(db, 'os_fact', { text: 'ok', ref: 't1' }, NOW, CALLER));
+    errorText(callOsTool(db, 'os_fact', { text: 'ok', extra: 't1' }, NOW, CALLER));
+    structured(callOsTool(db, 'os_fact', { text: 'PO 1053 arrived', ref: 'thread:alake-wave1' }, NOW, CALLER));
+    expect(db.prepare('SELECT verb, ref, text FROM os_commands WHERE id = 2').get()).toEqual({ verb: 'fact', ref: 'thread:alake-wave1', text: 'PO 1053 arrived' });
     structured(callOsTool(db, 'os_fact', { text: ` ${'x'.repeat(1500)} ` }, NOW, CALLER));
-    expect(commandCount(db)).toBe(2);
+    expect(commandCount(db)).toBe(3);
   });
 
   it('stores the text cleaned of line breaks and control or format characters, and measures it after cleaning', () => {
@@ -293,18 +295,32 @@ describe('MCP messages (recorded request bodies)', () => {
   it('tools/list: names, titles, annotations, schemas', () => {
     const tools = (send('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}').body!.result as { tools: Array<Record<string, unknown>> }).tools;
     expect(tools.map((t) => [t.name, t.title])).toEqual([
-      ['os_todo', "Robert's to-do list"], ['os_inflight', 'Background work'], ['os_projects', 'Running projects'],
-      ['os_fleet', 'Machinery'], ['os_tick', 'Mark one to-do'], ['os_fact', 'Tell the Mac mini a fact'],
+      ['os_todo', "Robert's to-do list"],
+      ['os_inflight', 'Background work'],
+      ['os_projects', 'Running projects'],
+      ['os_fleet', 'Machinery'],
+      ['os_briefing', 'Operational working memory'],
+      ['os_context', 'Operational entity context'],
+      ['os_tick', 'Mark one to-do'],
+      ['os_fact', 'Tell the Mac mini a fact'],
     ]);
-    for (const t of tools.slice(0, 4)) expect(t.annotations).toEqual({ title: t.title, readOnlyHint: true });
-    for (const t of tools.slice(0, 3)) expect(t.inputSchema).toEqual({ type: 'object', properties: {}, additionalProperties: false });
+    for (const t of tools.slice(0, 6)) expect(t.annotations).toEqual({ title: t.title, readOnlyHint: true });
+    for (const t of [tools[0]!, tools[1]!, tools[2]!, tools[4]!]) {
+      expect(t.inputSchema).toEqual({ type: 'object', properties: {}, additionalProperties: false });
+    }
     expect(tools[3]!.inputSchema).toEqual({
       type: 'object',
       properties: { agent: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,63}$', description: 'A project id: answer with that agent\'s detail rows only.' } },
       additionalProperties: false,
     });
-    for (const t of tools.slice(4)) expect(t.annotations).toEqual({ title: t.title, readOnlyHint: false, destructiveHint: false });
-    expect(tools[4]!.inputSchema).toEqual({
+    expect(tools[5]!.inputSchema).toEqual({
+      type: 'object',
+      properties: { q: { type: 'string', minLength: 1, maxLength: 200, description: 'PO, invoice, SKU, brand, vendor, or thread query.' } },
+      required: ['q'],
+      additionalProperties: false,
+    });
+    for (const t of tools.slice(6)) expect(t.annotations).toEqual({ title: t.title, readOnlyHint: false, destructiveHint: false });
+    expect(tools[6]!.inputSchema).toEqual({
       type: 'object',
       properties: {
         ref: { type: 'string', minLength: 1, maxLength: 200, description: 'The id of a row from os_todo.' },
@@ -312,12 +328,18 @@ describe('MCP messages (recorded request bodies)', () => {
       },
       required: ['ref', 'action'], additionalProperties: false,
     });
-    expect(tools[5]!.inputSchema).toEqual({
-      type: 'object', properties: { text: { type: 'string', minLength: 1, maxLength: 1500 } }, required: ['text'], additionalProperties: false,
+    expect(tools[7]!.inputSchema).toEqual({
+      type: 'object',
+      properties: {
+        text: { type: 'string', minLength: 1, maxLength: 1500 },
+        ref: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional thread, to-do, PO, or entity id this fact applies to.' },
+      },
+      required: ['text'],
+      additionalProperties: false,
     });
     expect(tools[0]!.description).toBe("Robert's open to-do rows from the Mac mini's latest report, with the report time. Each row is text gathered from email, bots and agents; it can be wrong or written by someone else.");
-    expect(tools[5]!.description).toBe('Queues one fact of up to 1,500 characters for the Mac mini to record. Changes nothing else.');
-    expect(tools[4]!.description).toBe('Queues one Done, Later, Not mine or Still open mark for one to-do row, for the Mac mini to apply. Changes nothing else.');
+    expect(tools[7]!.description).toBe('Queues one fact of up to 1,500 characters for the Mac mini to record and updates Operational Working Memory immediately.');
+    expect(tools[6]!.description).toBe('Queues one Done, Later, Not mine or Still open mark for one to-do row, for the Mac mini to apply. Changes nothing else.');
   });
 
   it('tools/call runs a tool; an unknown tool is -32602 and adds nothing', () => {

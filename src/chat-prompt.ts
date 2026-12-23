@@ -198,6 +198,8 @@ When ${userName} asks for an action, do it with the tools rather than describing
 export interface ChatContext {
   /** Output of buildDailyContext(): master files + yesterday's reflection. */
   dailyContext: string;
+  /** Compact operational working memory block (admin only; omitted when empty). */
+  opsMemoryContext?: string;
   taskContext: string;
   smsContext: string;
   emailContext: string;
@@ -224,7 +226,8 @@ export function buildVolatileSystemText(ctx: ChatContext, isAdmin: boolean): str
     return `RECENT EMAILS (last 48 hours):
 ${ctx.emailContext}`;
   }
-  return `${ctx.dailyContext}
+  const opsBlock = ctx.opsMemoryContext?.trim() ? `\n\n${ctx.opsMemoryContext.trim()}` : '';
+  return `${ctx.dailyContext}${opsBlock}
 
 MICROSOFT TO DO TASKS:
 ${ctx.taskContext}

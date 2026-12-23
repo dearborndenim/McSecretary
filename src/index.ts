@@ -72,6 +72,8 @@ import { createRfqFilesRouter, rfqFilesDir } from './email/rfq-files.js';
 import { extractRfqOptions, saveRfqAttachments, postVendorQuote, sendRfqAcknowledgement } from './email/rfq-runtime.js';
 import { insertEvent } from './db/event-queries.js';
 import { runExpirySweep, runMissedDeliveryCheck, runOsWatch, OS_WATCH_SCHEDULE, buildTrustMonthlySummary, buildAgentReview, trailingDaysSince, AGENT_REVIEW_DEFAULT_DAYS, AGENT_REVIEW_MAX_DAYS } from './spine/jobs.js';
+import { runMemoryGc } from './memory/gc.js';
+import { compileTelegramMemoryBlock } from './memory/compiler.js';
 import { feedWatchConfigFromEnv, feedWatchEnabled, formatFeedSection, listFeedRows, loadFeedWatchConfig, runFeedWatch } from './spine/feed-watch.js';
 import { getCatalogue, checkCatalogueAgainstBrand } from './staff/catalogue.js';
 import { setStaffDeps, createWriteLimiter, executeStaffTool } from './staff/execute.js';
@@ -394,6 +396,24 @@ async function handleOsWatch(): Promise<void> {
     try { spineWake?.('grok_task_chief', id); } catch (err) { console.error('OS watch wake failed:', err); }
   } catch (err) {
     console.error('OS watch failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+/** Every 5 min: deterministic Operational Working Memory GC (fact TTL quarantine, expired lease reclaim, waiting promotion, thread auto-resolve, >7d closed action vacuum). */
+async function handleMemoryGc(): Promise<void> {
+  try {
+    const res = runMemoryGc(db, new Date().toISOString());
+    const changed = res.quarantined_facts + res.reclaimed_leases + res.quarantined_actions
+      + res.promoted_waiting + res.auto_resolved_threads + res.vacuumed_actions;
+    if (changed > 0) {
+      console.log(
+        `Memory GC (rev ${res.rev}): quarantined_facts=${res.quarantined_facts}, reclaimed=${res.reclaimed_leases}, `
+        + `quarantined_actions=${res.quarantined_actions}, promoted=${res.promoted_waiting}, `
+        + `resolved_threads=${res.auto_resolved_threads}, vacuumed=${res.vacuumed_actions}`,
+      );
+    }
+  } catch (err) {
+    console.error('Memory GC failed:', err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -1723,6 +1743,14 @@ async function handleIncomingMessage(user: User, text: string): Promise<string> 
     const emailContext = formatEmailsForContext(emailResults.flat());
     const smsContext = isAdmin ? getRecentSmsMessages(db, 24, 30) : '';
     const dailyContext = isAdmin ? buildDailyContext() : '';
+    let opsMemoryContext = '';
+    if (isAdmin) {
+      try {
+        opsMemoryContext = compileTelegramMemoryBlock(db, new Date().toISOString());
+      } catch (err) {
+        console.error('Failed to compile Telegram operational memory block:', err);
+      }
+    }
     const conversationHistory = buildConversationHistory(user.id, today);
     // Staff actions (spec §7.1/§7.2): the user's catalogue actions, as tools.
     const catalogue = getCatalogue();
@@ -1742,7 +1770,7 @@ async function handleIncomingMessage(user: User, text: string): Promise<string> 
           id: t.name, kind: catalogue.actions[t.name]!.kind, description: catalogue.actions[t.name]!.description,
         })),
       },
-      { dailyContext, taskContext, smsContext, emailContext },
+      { dailyContext, opsMemoryContext, taskContext, smsContext, emailContext },
     );
 
     const historyWithoutLast = conversationHistory.slice(0, -1);
@@ -2104,6 +2132,7 @@ async function main() {
     { name: 'Spine Sweep', schedule: '0 5 * * *', handler: handleSpineSweep, description: 'Daily 5 AM CT — expire stale proposals, report undrained events and failed runs' },
     { name: 'Missed Delivery Check', schedule: '20 * * * *', handler: handleMissedDeliveryCheck, description: 'Hourly — design sheets an agent has not taken in 24h, sent to Chief on grok_task_chief' },
     { name: 'OS Watch', schedule: OS_WATCH_SCHEDULE, handler: handleOsWatch, description: 'Every 5 min — tells Chief once when the Mac mini stops posting snapshots for 15 min, and once when it is back (silent before the first snapshot)' },
+    { name: 'Memory GC', schedule: '*/5 * * * *', handler: handleMemoryGc, description: 'Every 5 min — quarantine expired facts, reclaim expired action leases, promote overdue waiting actions, auto-resolve done threads, vacuum >7d closed actions' },
     { name: 'Feed Watch', schedule: '40 * * * *', handler: handleFeedWatch, description: 'Hourly :40 — each hand\'s /api/integration/feeds; a feed turning bad goes to Chief on grok_task_chief (FEED_WATCH off|on)' },
     { name: 'Trust Monthly Summary', schedule: '0 7 1 * *', handler: handleTrustMonthlySummary, description: '1st of month 7 AM CT — per-agent trust ledger summary for promotion decisions' },
     { name: 'Lions Schedule Check', schedule: '0 6,12,18 * * *', handler: handleLionsCheck, description: '6 AM / noon / 6 PM CT — diff the CPS SCORE! sheet for South Loop Lions changes' },

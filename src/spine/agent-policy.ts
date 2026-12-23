@@ -36,6 +36,11 @@ export interface AgentPolicyEntry {
    */
   os_snapshot: boolean;
   /**
+   * POST /spine/memory/{batch,intake,gc} operational memory writes for restricted agents.
+   * Optional in AGENT_POLICY JSON (defaults to false when omitted).
+   */
+  memory_write?: boolean;
+  /**
    * GET /spine/hands/<hand>/<path> for exactly these `"<hand>:<path>"` items (the path and its children), when
    * hands_proxy is false. `<path>` sits under /api/integration/, so the built-in feedback read is never granted here.
    */
@@ -55,7 +60,7 @@ export type AgentPolicy = Map<string, AgentPolicyEntry>;
 export const RESTRICTED_PREFIXES = ['grok-', 'cs-agent-alerts', 'os-snapshot', 'runner', 'payroll-desk'];
 export const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,30}$/;
 
-const ENTRY_FIELDS = ['propose', 'events', 'hands_proxy', 'outcomes', 'brands', 'runs', 'files', 'inbox_sweep_log', 'admin_read', 'os_snapshot', 'hands_read', 'rate'];
+const ENTRY_FIELDS = ['propose', 'events', 'hands_proxy', 'outcomes', 'brands', 'runs', 'files', 'inbox_sweep_log', 'admin_read', 'os_snapshot', 'memory_write', 'hands_read', 'rate'];
 const PROPOSE_FIELDS = ['hands', 'action_types'];
 const EVENTS_FIELDS = ['post_types', 'drain_types', 'source_hand'];
 const RATE_FIELDS = ['events_per_hour', 'proposals_per_hour', 'files_per_hour'];
@@ -180,6 +185,7 @@ function parseEntry(agent: string, raw: unknown): AgentPolicyEntry {
     inbox_sweep_log: parseFlag(agent, 'inbox_sweep_log', raw.inbox_sweep_log),
     admin_read: parseFlag(agent, 'admin_read', raw.admin_read),
     os_snapshot: parseFlag(agent, 'os_snapshot', raw.os_snapshot),
+    memory_write: parseFlag(agent, 'memory_write', raw.memory_write),
     hands_read: parseHandsRead(agent, raw.hands_read),
     rate,
   };

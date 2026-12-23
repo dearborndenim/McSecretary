@@ -9,6 +9,7 @@ import { initializeInboxSweepSchema } from './inbox-sweep-schema.js';
 import { initializeChiefDigestSchema } from './chief-digest-schema.js';
 import { initializeOsSchema } from './os-schema.js';
 import { initializeOsOAuthSchema } from './os-oauth-schema.js';
+import { initializeMemorySchema } from '../memory/schema.js';
 
 export function initializeSchema(db: Database.Database): void {
   db.exec(`
@@ -77,4 +78,5 @@ export function initializeSchema(db: Database.Database): void {
   initializeChiefDigestSchema(db);
   initializeOsSchema(db);
   initializeOsOAuthSchema(db);
+  initializeMemorySchema(db);
 }
