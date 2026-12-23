@@ -17,6 +17,7 @@ let _spineHttp: SpineHttp | null = null;
 let _lionsHttp: SpineHttp | null = null;
 let _rfqFilesHttp: SpineHttp | null = null;
 let _staffUiHttp: SpineHttp | null = null;
+let _boardHttp: SpineHttp | null = null;
 let _osConnectorHttp: SpineHttp | null = null;
 
 /**
@@ -31,6 +32,11 @@ export function setOsConnectorHttpHandler(handler: SpineHttp): void {
 /** Wired from src/index.ts. Handles /staff and /staff/* — the staff admin UI (src/staff/ui/router.ts). */
 export function setStaffUiHttpHandler(handler: SpineHttp): void {
   _staffUiHttp = handler;
+}
+
+/** Wired from src/index.ts. Handles /board and /board/* — the executive report card & TV wall (src/board/router.ts). */
+export function setBoardHttpHandler(handler: SpineHttp): void {
+  _boardHttp = handler;
 }
 
 /** Wired from src/index.ts. Handles /spine/* before the legacy routes. */
@@ -210,6 +216,10 @@ export function startApiServer(port: number = 3000): http.Server {
 
     if (_staffUiHttp && (req.url ?? '').startsWith('/staff')) {
       if (await _staffUiHttp(req, res)) return;
+    }
+
+    if (_boardHttp && (req.url ?? '').startsWith('/board')) {
+      if (await _boardHttp(req, res)) return;
     }
 
     if (_spineHttp && (req.url ?? '').startsWith('/spine/')) {

@@ -104,12 +104,12 @@ export function readFlash(s: UiSecrets, sessionNonce: string, token: string | un
   }
 }
 
-export function flashCookie(token: string): string {
-  return `${FLASH_COOKIE}=${token}; Path=/staff; HttpOnly; Secure; SameSite=Lax; Max-Age=${FLASH_TTL_MS / 1000}`;
+export function flashCookie(token: string, cookiePath = '/staff'): string {
+  return `${FLASH_COOKIE}=${token}; Path=${cookiePath}; HttpOnly; Secure; SameSite=Lax; Max-Age=${FLASH_TTL_MS / 1000}`;
 }
 
-export function clearedFlashCookie(): string {
-  return `${FLASH_COOKIE}=; Path=/staff; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+export function clearedFlashCookie(cookiePath = '/staff'): string {
+  return `${FLASH_COOKIE}=; Path=${cookiePath}; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 }
 
 /** The CSRF token for a session: derived from its nonce, so it is useless with any other session. */
@@ -121,12 +121,12 @@ export function csrfValid(s: UiSecrets, sessionNonce: string, token: unknown): b
   return typeof token === 'string' && token.length > 0 && safeEqual(token, csrfToken(s, sessionNonce));
 }
 
-export function sessionCookie(token: string): string {
-  return `${SESSION_COOKIE}=${token}; Path=/staff; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
+export function sessionCookie(token: string, cookiePath = '/'): string {
+  return `${SESSION_COOKIE}=${token}; Path=${cookiePath}; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
 }
 
-export function clearedSessionCookie(): string {
-  return `${SESSION_COOKIE}=; Path=/staff; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+export function clearedSessionCookie(cookiePath = '/'): string {
+  return `${SESSION_COOKIE}=; Path=${cookiePath}; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 }
 
 export function readCookie(header: string | undefined, name: string): string | undefined {
@@ -137,6 +137,32 @@ export function readCookie(header: string | undefined, name: string): string | u
     if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
   }
   return undefined;
+}
+
+/** All values of a named cookie from a Cookie header (handles legacy Path=/staff alongside Path=/). */
+export function readCookies(header: string | undefined, name: string): string[] {
+  if (!header) return [];
+  const out: string[] = [];
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) out.push(part.slice(eq + 1).trim());
+  }
+  return out;
+}
+
+/** Verifies any matching session cookie in the Cookie header, returning the first valid nonce + raw token. */
+export function verifySessionHeader(
+  s: UiSecrets,
+  db: Database.Database,
+  cookieHeader: string | undefined,
+  nowMs: number,
+): { nonce: string; token: string } | null {
+  for (const token of readCookies(cookieHeader, SESSION_COOKIE)) {
+    const nonce = verifySession(s, db, token, nowMs);
+    if (nonce) return { nonce, token };
+  }
+  return null;
 }
 
 /**

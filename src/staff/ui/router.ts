@@ -21,9 +21,9 @@ import { loadBrandConfig } from '../../spine/brand-config.js';
 import type { TrustLevel } from '../../spine/types.js';
 import type { StaffCatalogue } from '../catalogue.js';
 import {
-  FLASH_COOKIE, SESSION_COOKIE, clearedFlashCookie, clearedSessionCookie, createLoginLimiter, csrfToken, csrfValid,
+  FLASH_COOKIE, clearedFlashCookie, clearedSessionCookie, createLoginLimiter, csrfToken, csrfValid,
   flashCookie, issueFlash, issueSession, passwordMatches, readCookie, readFlash, sessionCookie, uiSecretsFromEnv,
-  verifySession, type LoginLimiter, type Notice, type UiSecrets,
+  verifySessionHeader, type LoginLimiter, type Notice, type UiSecrets,
 } from './auth.js';
 import { html, layout, type NavKey, type Safe } from './render.js';
 import { postConnectorRevoke, postPeople, renderPeople } from './pages/people.js';
@@ -73,9 +73,21 @@ function send(res: http.ServerResponse, status: number, body: string, headers: R
   res.end(body);
 }
 
-function redirect(res: http.ServerResponse, to: string, headers: Record<string, string> = {}): void {
+function redirect(res: http.ServerResponse, to: string, headers: Record<string, string | string[]> = {}): void {
   res.writeHead(303, { Location: to, ...SECURITY_HEADERS, ...headers });
   res.end();
+}
+
+/** Accepts only a safe relative redirect target under /board or /staff; null otherwise. */
+export function sanitizeLoginNext(raw: string | null | undefined): string | null {
+  if (!raw || raw.length > 200) return null;
+  if (!raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\') || /[\r\n]/.test(raw)) return null;
+  const [pathname] = raw.split('?', 1) as [string];
+  if (pathname.split('/').includes('..')) return null;
+  if (pathname === '/board' || pathname.startsWith('/board/') || pathname === '/staff' || pathname.startsWith('/staff/')) {
+    return raw;
+  }
+  return null;
 }
 
 /**
@@ -107,11 +119,12 @@ function readForm(req: http.IncomingMessage): Promise<URLSearchParams | null> {
   });
 }
 
-function loginPage(message?: string): string {
+function loginPage(message?: string, next?: string | null): string {
+  const safeNext = sanitizeLoginNext(next);
   return layout({
     title: 'Sign in', nav: null, notice: message ? { text: message, error: true } : null,
     body: html`<h1>McSecretary staff</h1>
-<form method="post" action="/staff/login" class="row"><input type="password" name="password" autocomplete="current-password" required autofocus>
+<form method="post" action="/staff/login" class="row">${safeNext ? html`<input type="hidden" name="next" value="${safeNext}">` : ''}<input type="password" name="password" autocomplete="current-password" required autofocus>
 <button>Sign in</button></form>`,
   });
 }
@@ -172,14 +185,20 @@ export function createStaffRouter(deps: StaffUiDeps) {
         return true;
       }
       const nowMs = Date.parse(deps.now());
-      const nonce = verifySession(secrets, deps.db, readCookie(req.headers.cookie, SESSION_COOKIE), nowMs);
+      const verified = verifySessionHeader(secrets, deps.db, req.headers.cookie, nowMs);
+      const nonce = verified?.nonce ?? null;
 
       if (path === '/staff/login') {
+        const nextQuery = sanitizeLoginNext(url.searchParams.get('next'));
         if (req.method === 'GET') {
-          if (nonce) redirect(res, '/staff'); else send(res, 200, loginPage());
+          if (nonce && verified) {
+            redirect(res, nextQuery ?? '/staff', nextQuery?.startsWith('/board') ? { 'Set-Cookie': sessionCookie(verified.token) } : {});
+          } else {
+            send(res, 200, loginPage(undefined, nextQuery));
+          }
           return true;
         }
-        if (req.method === 'POST') return await login(req, res, secrets, nowMs);
+        if (req.method === 'POST') return await login(req, res, secrets, nowMs, nextQuery);
         send(res, 405, 'Method not allowed', { Allow: 'GET, POST' });
         return true;
       }
@@ -223,7 +242,7 @@ export function createStaffRouter(deps: StaffUiDeps) {
 
       if (path === '/staff/logout') {
         revokeStaffSession(deps.db, nonce, ctx.nowIso);
-        redirect(res, '/staff/login', { 'Set-Cookie': clearedSessionCookie() });
+        redirect(res, '/staff/login', { 'Set-Cookie': [clearedSessionCookie('/'), clearedSessionCookie('/staff')] });
         return true;
       }
       let result: PostResult | null = null;
@@ -249,18 +268,25 @@ export function createStaffRouter(deps: StaffUiDeps) {
     }
   };
 
-  async function login(req: http.IncomingMessage, res: http.ServerResponse, secrets: UiSecrets, nowMs: number): Promise<boolean> {
+  async function login(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    secrets: UiSecrets,
+    nowMs: number,
+    nextQuery: string | null,
+  ): Promise<boolean> {
     const ip = clientIp(req);
     // Counted before the body is awaited, so concurrent attempts share one budget.
     if (!limiter.take(ip, nowMs)) {
       req.resume();
-      send(res, 429, loginPage('Too many attempts. Try again in 15 minutes.'), { 'Retry-After': '900' });
+      send(res, 429, loginPage('Too many attempts. Try again in 15 minutes.', nextQuery), { 'Retry-After': '900' });
       return true;
     }
     const form = await readForm(req);
+    const nextTarget = sanitizeLoginNext(form?.get('next')) ?? nextQuery;
     const password = form?.get('password') ?? '';
     if (!passwordMatches(password, secrets.password)) {
-      send(res, 401, loginPage('Wrong password.'));
+      send(res, 401, loginPage('Wrong password.', nextTarget));
       return true;
     }
     limiter.succeed(ip);
@@ -270,7 +296,7 @@ export function createStaffRouter(deps: StaffUiDeps) {
       recordAdminAudit(deps.db, { action: 'login', target: null, detail: { ip } }, nowIso);
       return issueSession(secrets, deps.db, nowMs);
     })();
-    redirect(res, '/staff', { 'Set-Cookie': sessionCookie(token) });
+    redirect(res, nextTarget ?? '/staff', { 'Set-Cookie': sessionCookie(token) });
     return true;
   }
 }

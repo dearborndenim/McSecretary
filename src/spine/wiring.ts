@@ -210,8 +210,30 @@ export function buildSpine(d: SpineBuildDeps) {
     agentPolicy: d.agentPolicy, feedbackRoot, filesDir: spineFilesDir(d.env), wake, grokAction, chiefDecision,
   });
 
+  /**
+   * Direct executive approve/reject from /board (no Telegram card reply spam
+   * when SPINE_TELEGRAM_CARDS=off or the proposal card was suppressed).
+   */
+  const decideProposal = async (
+    id: number,
+    decision: 'approve' | 'reject',
+    by: string,
+  ) => {
+    const p = getProposalById(d.db, id);
+    const chatId = p?.telegram_chat_id;
+    const reply = (!telegramCardsOff && chatId && chatId !== 'suppressed')
+      ? replyTo(chatId)
+      : async () => {};
+    return relayProposalDecision(d.db, id, decision, by, {
+      now: d.now,
+      execute,
+      reply,
+      onDecided: notifyRequesterOf,
+    });
+  };
+
   return {
-    file, onCallback, onText, handleHttp, execute, handFetch: fetchWithTimeout, loadBrand, notifyRequester: notifyRequesterOf, wake,
+    file, onCallback, onText, handleHttp, execute, decideProposal, handFetch: fetchWithTimeout, loadBrand, notifyRequester: notifyRequesterOf, wake,
   };
 }
 

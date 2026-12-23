@@ -68,7 +68,8 @@ describe('staff admin UI', () => {
     clock.now = '2026-10-08T15:15:01.000Z';
     const ok = await login(SECRETS.password);
     expect(ok.status).toBe(303);
-    expect(ok.headers.get('set-cookie')).toMatch(/^staff_session=v1\.[^;]+; Path=\/staff; HttpOnly; Secure; SameSite=Lax; Max-Age=604800$/);
+    // Path=/ so the same staff_session cookie authenticates both /staff and /board.
+    expect(ok.headers.get('set-cookie')).toMatch(/^staff_session=v1\.[^;]+; Path=\/; HttpOnly; Secure; SameSite=Lax; Max-Age=604800$/);
   });
 
   it('counts concurrent attempts before reading the body: of 6 at once, at most 5 reach the password check', async () => {

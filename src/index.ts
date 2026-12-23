@@ -49,8 +49,10 @@ import {
   setLionsHttpHandler,
   setRfqFilesHttpHandler,
   setStaffUiHttpHandler,
+  setBoardHttpHandler,
   setOsConnectorHttpHandler,
 } from './api.js';
+import { createBoardRouter } from './board/router.js';
 import { createLoginLimiter } from './staff/ui/auth.js';
 import { createOsOAuth } from './os/oauth-routes.js';
 import { createOsConnectorHttp } from './os/connector-http.js';
@@ -1970,6 +1972,16 @@ async function main() {
     limiter: staffLoginLimiter,
   }));
   if (!process.env.STAFF_UI_PASSWORD) console.warn('staff-ui: STAFF_UI_PASSWORD is not set; /staff answers 503');
+
+  // Executive Report Card & Focus Board at /board (+ read-only Factory TV wall at /board/tv/<token>).
+  setBoardHttpHandler(createBoardRouter({
+    db,
+    env: process.env,
+    now: () => new Date().toISOString(),
+    fetch: (url, init) => fetch(url, init),
+    decideProposal: spine.decideProposal,
+    wake: spine.wake,
+  }));
 
   // Company OS connector at /os/ and /.well-known/oauth-* (503 until its settings are set).
   {

@@ -114,14 +114,14 @@ code{font-size:13px}
  nav form{margin-left:0}
 }`;
 
-export type NavKey = 'people' | 'activity' | 'agents' | 'catalogue' | null;
+export type NavKey = 'board' | 'people' | 'activity' | 'agents' | 'catalogue' | null;
 
 export function layout(opts: {
   title: string; nav: NavKey; csrf?: string; notice?: { text: string; error?: boolean } | null; body: Safe;
 }): string {
   const link = (key: NavKey, href: string, label: string) => html`<a href="${href}" class="${opts.nav === key ? 'on' : ''}">${label}</a>`;
   const nav = opts.csrf
-    ? html`<nav>${link('people', '/staff', 'People')}${link('activity', '/staff/activity', 'Activity')}${link('agents', '/staff/agents', 'Agents')}${link('catalogue', '/staff/catalogue', 'Catalogue')}
+    ? html`<nav>${link('board', '/board', 'Board')}${link('people', '/staff', 'People')}${link('activity', '/staff/activity', 'Activity')}${link('agents', '/staff/agents', 'Agents')}${link('catalogue', '/staff/catalogue', 'Catalogue')}
 <form method="post" action="/staff/logout">${csrfField(opts.csrf)}<button>Sign out</button></form></nav>`
     : html``;
   const notice = opts.notice ? html`<div class="notice ${opts.notice.error ? 'err' : ''}">${opts.notice.text}</div>` : html``;
