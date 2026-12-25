@@ -10,7 +10,9 @@ import {
   type OpsThreadRow,
 } from './schema.js';
 import {
+  MAX_THREAD_EXTERNAL_REFS,
   applyMemoryBatch,
+  capExternalRefs,
   isBatchDuplicate,
   type FactOverrideNotice,
   type MemoryConflictNotice,
@@ -22,6 +24,7 @@ export type FeedbackClassification =
   | 'completion_or_resolution'
   | 'policy_or_rule'
   | 'milestone_note'
+  | 'record_only'
   | 'duplicate';
 
 export interface FeedbackIntakeRequest {
@@ -90,12 +93,9 @@ function escapeRegExp(s: string): string {
 
 function extractEntityTokens(quote: string, entityRefs?: string[]): string[] {
   const out = new Set<string>();
-  for (const r of entityRefs ?? []) {
-    if (typeof r === 'string' && r.trim()) out.add(r.trim());
-  }
   const patterns = [
-    /\b(?:PO|BOL|INV|INVOICE)[- #]?\d{2,8}\b/gi,
-    /#\d{3,7}\b/g,
+    /\b(?:PO|BOL|INV|INVOICE)[- #:]*\d{2,12}\b/gi,
+    /(?<![a-z0-9_:-])(?<!\b(?:pr|pull|issue|commit|line|step|msg|seq|port|err|error|bug|q)\s*)#\d{3,7}(?![0-9a-fA-F])\b/gi,
     /\b[A-Z]{2,5}-WO-[A-Z0-9-]+\b/gi,
     /\bthread:[a-z0-9_:-]+\b/gi,
     /\bact:[a-z0-9_:-]+\b/gi,
@@ -106,19 +106,22 @@ function extractEntityTokens(quote: string, entityRefs?: string[]): string[] {
       out.add(m[0]);
     }
   }
+  for (const r of entityRefs ?? []) {
+    if (typeof r === 'string' && r.trim()) out.add(r.trim());
+  }
   return Array.from(out);
 }
 
-/** Canonicalizes an order/PO/BOL/invoice/WO token (e.g. "PO 1053" / "po:1053" -> "po:1053") or returns null. */
+/** Canonicalizes an order/PO/BOL/invoice/WO token (e.g. "PO 1053" / "po:1053" -> "po:1053", "Invoice #1744" / "#1744" -> "inv:1744") or returns null. */
 function canonicalOrderEntity(tok: string): string | null {
   const t = tok.trim();
-  const cmp = /^(po|bol|inv|invoice)[- #:_]*(\d{2,8})$/i.exec(t);
+  const cmp = /^(po|bol|inv|invoice)[- #:_]*(\d{2,12})$/i.exec(t);
   if (cmp) {
     const p = cmp[1]!.toLowerCase().startsWith('inv') ? 'inv' : cmp[1]!.toLowerCase();
     return `${p}:${cmp[2]}`;
   }
   const hash = /^#(\d{3,7})$/.exec(t);
-  if (hash) return `#${hash[1]}`;
+  if (hash) return `inv:${hash[1]}`;
   const wo = /^([a-z]{2,5}-wo-[a-z0-9-]+)$/i.exec(t);
   if (wo) return wo[1]!.toLowerCase();
   return null;
@@ -127,12 +130,12 @@ function canonicalOrderEntity(tok: string): string | null {
 /** Extracts all distinct canonical order/PO/BOL/invoice/WO entities mentioned in a free-text description. */
 function extractDistinctOrderEntities(text: string): string[] {
   const set = new Set<string>();
-  for (const m of text.matchAll(/\b(po|bol|inv|invoice)[- #:_]*(\d{2,8})\b/gi)) {
+  for (const m of text.matchAll(/\b(po|bol|inv|invoice)[- #:_]*(\d{2,12})\b/gi)) {
     const p = m[1]!.toLowerCase().startsWith('inv') ? 'inv' : m[1]!.toLowerCase();
     set.add(`${p}:${m[2]}`);
   }
-  for (const m of text.matchAll(/#(\d{3,7})\b/g)) {
-    set.add(`#${m[1]}`);
+  for (const m of text.matchAll(/(?<![a-z0-9_:-])(?<!\b(?:pr|pull|issue|commit|line|step|msg|seq|port|err|error|bug|q)\s*)#(\d{3,7})(?![0-9a-fA-F])\b/gi)) {
+    set.add(`inv:${m[1]}`);
   }
   for (const m of text.matchAll(/\b([a-z]{2,5}-wo-[a-z0-9-]+)\b/gi)) {
     set.add(m[1]!.toLowerCase());
@@ -142,7 +145,7 @@ function extractDistinctOrderEntities(text: string): string[] {
 
 /** Boundary-safe regex for matching an extracted entity token against text/IDs. */
 function buildEntityTokenRegex(tok: string): RegExp {
-  const cmp = /^(po|bol|inv|invoice)[- #:_]*(\d{2,8})$/i.exec(tok.trim());
+  const cmp = /^(po|bol|inv|invoice)[- #:_]*(\d{2,12})$/i.exec(tok.trim());
   if (cmp) {
     const p = cmp[1]!.toLowerCase();
     const digits = escapeRegExp(cmp[2]!);
@@ -154,9 +157,114 @@ function buildEntityTokenRegex(tok: string): RegExp {
   const hash = /^#(\d{3,7})$/.exec(tok.trim());
   if (hash) {
     const digits = escapeRegExp(hash[1]!);
-    return new RegExp(`(?:(?:#${digits})|(?:(?:^|[^a-z0-9])(?:inv(?:oice)?|order|card|id|qbo)[- #:_]*${digits}))(?:$|[^a-z0-9])`, 'i');
+    return new RegExp(`(?:(?:#${digits})|(?:(?:^|[^a-z0-9])(?:inv(?:oice)?|order|card|id|qbo|bill|check)[- #:_]*${digits}))(?:$|[^a-z0-9])`, 'i');
   }
   return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(tok.trim().toLowerCase())}(?:$|[^a-z0-9])`, 'i');
+}
+
+export function isRecordOnlyOrAutomatedRelay(quote: string): boolean {
+  const s = quote.trim();
+  if (!s) return false;
+  if (/\brecord[- ]only\b/i.test(s)) return true;
+  if (/\bchange\s+no\s+(?:[a-z0-9_-]+\s+)?status\b/i.test(s)) return true;
+  if (/^(?:\[[^\]]+\]\s*)?RELAY:\s*(?:end[- ]of[- ]day\b|eod\b|daily\b.*\breconciliation\b|reconciliation\b)/i.test(s)) return true;
+  if (/^(?:\[[^\]]+\]\s*)?(?:shipped|deployed)\s+and\s+verified\s+live\b/i.test(s)) return true;
+  return false;
+}
+
+export function isBoardQuestionAction(action: Pick<OpsActionRow, 'action_id' | 'dedupe_key'>): boolean {
+  return /^act:board-q\d+\b/i.test(action.action_id)
+    || /^board:q\d+\b/i.test(action.dedupe_key ?? '')
+    || /^board:q\d+\b/i.test(action.action_id);
+}
+
+export function parseBoardQuestionAnswer(quote: string): {
+  qNum: string;
+  dedupeKey: string;
+  actionId: string;
+  answerText: string;
+} | null {
+  const s = quote.trim();
+  const m = s.match(/(?:\[board\]\s*q#?|\bboard[:\s-]+q#?)(\d+)\b\s*[:—\-]?\s*(.*)/i);
+  if (!m) return null;
+  return {
+    qNum: m[1]!,
+    dedupeKey: `board:q${m[1]}`,
+    actionId: `act:board-q${m[1]}`,
+    answerText: (m[2] ?? '').trim() || s,
+  };
+}
+
+const AFFIRMATIVE_CLAUSE_SEP_RE = /(?:(?<!\b(?:inc|ltd|corp|co|llc|no|vs|mr|mrs|ms|dr|st|ave|approx|est))\.(?!\d)|[;!?\n])+|\s+[—–-]\s+|\b(?:but|however|although|though|except|whereas)\b|,\s+(?:and\s+)?(?=(?:we|i|robert|merab|olivier)\b)|,\s*(?=(?:not|never)\b)|(?<=\b(?:inc|ltd|corp|co|llc)\.)\s+(?=(?:we|i|robert|merab|olivier|but|however)\b)/gi;
+
+function splitClausesWithSeparators(s: string): Array<{ text: string; sep: string }> {
+  const segments: Array<{ text: string; sep: string }> = [];
+  let lastIdx = 0;
+  for (const m of s.matchAll(AFFIRMATIVE_CLAUSE_SEP_RE)) {
+    const idx = m.index ?? 0;
+    segments.push({ text: s.slice(lastIdx, idx), sep: m[0] });
+    lastIdx = idx + m[0].length;
+  }
+  if (lastIdx < s.length) {
+    segments.push({ text: s.slice(lastIdx), sep: '' });
+  }
+  return segments;
+}
+
+export function extractAffirmativeCompletionInfo(quote: string): {
+  affirmative: boolean;
+  clauses: string[];
+} {
+  const s = quote.trim();
+  if (!s) return { affirmative: false, clauses: [] };
+  const segments = splitClausesWithSeparators(s);
+  const verbRe = /\b(already\s+(?:cut|paid|sent|shipped|done|wired|ordered|approved|handled|closed|billed|invoiced|received|completed|settled)|paid|wired|transferred|funded|sent|completed|settled|received|shipped)\b/gi;
+  const affirmativeClauses: string[] = [];
+
+  for (const seg of segments) {
+    const clause = seg.text.trim();
+    if (!clause) continue;
+    if (/\?/.test(seg.sep)) continue;
+
+    let clauseHasAffirmative = false;
+    for (const m of clause.matchAll(verbRe)) {
+      const idx = m.index ?? 0;
+      const matchedVerb = m[0].toLowerCase();
+      const before = clause.slice(0, idx);
+      const after = clause.slice(idx + m[0].length);
+
+      if (matchedVerb === 'shipped' && /^\s+and\s+verified\s+live\b/i.test(after)) continue;
+      if (/^\s*[:=-]?\s*(?:no|false|not\b|none\b|0\b)/i.test(after)) continue;
+
+      if (/\b(?:nothing|none|nobody|no\s+one|neither|zero)\b(?![^]*,\s*(?:we|i)\b)/i.test(before)) continue;
+
+      if (/\bno\s+(?:(?!(?:we|i)\b)[a-z0-9_#'-]+,?\s+){0,8}$/i.test(before) && !/\bno\s+(?:problem|worries|issue|issues),\s*(?:we|i)\b/i.test(before)) {
+        continue;
+      }
+
+      if (/(?:\b(?:not|never|cannot|can't|won't|didn't|doesn't|don't|haven't|hasn't|hadn't|isn't|aren't|wasn't|weren't|shouldn't|wouldn't|couldn't|without|unpaid|unsent|unshipped)\b|n't\b)(?:\s+(?:[a-z0-9_#'-]+,?|or|nor|and)){0,6}\s*$/i.test(before)) {
+        continue;
+      }
+
+      if (/\b(?:to\s+be|will\s+be|shall\s+be|should\s+be|must\s+be|needs?\s+to\s+be|waiting\s+to\s+be|has\s+to\s+be|have\s+to\s+be|going\s+to\s+be)\s+(?:fully\s+|partially\s+)?$/i.test(before)) {
+        continue;
+      }
+      if (/\b(?:until|unless|whether|if)\b(?:\s+[a-z0-9_#'-]+){0,5}\s*$/i.test(before)) {
+        continue;
+      }
+
+      clauseHasAffirmative = true;
+      break;
+    }
+    if (clauseHasAffirmative) {
+      affirmativeClauses.push(clause);
+    }
+  }
+
+  return {
+    affirmative: affirmativeClauses.length > 0,
+    clauses: affirmativeClauses,
+  };
 }
 
 function findMatchingGoal(db: Database.Database, targetRaw: string): OpsGoalRow | undefined {
@@ -195,10 +303,18 @@ function findMatchingThread(
     if (hit) return hit;
   }
 
-  const words = quote
+  // Strip hyphenated repo slugs (dearborn-ai-agents, dearborn-theme, purchase-order-receiver) and emails/domains
+  // so technical repo identifiers never fuzzy-match apparel brand threads like 'dearborn-denim'.
+  const sanitizedForWords = quote
+    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, ' ')
+    .replace(/\bdearborn[-_][a-z0-9_-]+\b/gi, ' ')
+    .replace(/\bpurchase-order-receiver\b/gi, ' ')
+    .replace(/\bdearborn\.[a-z]{2,}\b/gi, ' ');
+
+  const words = sanitizedForWords
     .toLowerCase()
     .split(/[^a-z0-9]+/)
-    .filter((w) => w.length >= 4 && !['already', 'done', 'paid', 'wired', 'sent', 'that', 'this', 'with', 'from', 'have', 'been', 'hold', 'hands'].includes(w));
+    .filter((w) => w.length >= 4 && !['already', 'done', 'paid', 'wired', 'sent', 'that', 'this', 'with', 'from', 'have', 'been', 'hold', 'hands', 'shipped', 'verified', 'live'].includes(w));
   if (words.length === 0) return undefined;
 
   let best: { thread: OpsThreadRow; hits: number } | undefined;
@@ -224,27 +340,36 @@ function findMatchingOpenActions(
   quote: string,
   entityTokens: string[],
   hintThreadId?: string,
+  allowFuzzyForDonePrefix = false,
 ): OpsActionRow[] {
   const open = db.prepare(
     "SELECT * FROM ops_actions WHERE status NOT IN ('done','dropped') ORDER BY impact_usd DESC",
   ).all() as OpsActionRow[];
   if (open.length === 0) return [];
 
-  const boardMatch = quote.match(/\[board\]\s*q(\d+)\b|\bboard:q(\d+)\b|\bq(\d+)\s*[:=-]/i);
-  const boardKey = boardMatch ? `board:q${boardMatch[1] ?? boardMatch[2] ?? boardMatch[3]}` : null;
-  if (boardKey) {
-    const qHits = open.filter((a) => (a.dedupe_key ?? '').toLowerCase() === boardKey.toLowerCase() || a.action_id.toLowerCase() === boardKey.toLowerCase());
-    if (qHits.length > 0) return qHits;
+  const boardQ = parseBoardQuestionAnswer(quote);
+  if (boardQ) {
+    const qHits = open.filter((a) =>
+      (a.dedupe_key ?? '').toLowerCase() === boardQ.dedupeKey.toLowerCase()
+      || a.action_id.toLowerCase() === boardQ.dedupeKey.toLowerCase()
+      || a.action_id.toLowerCase() === boardQ.actionId.toLowerCase(),
+    );
+    return qHits;
   }
+
+  // Never auto-close act:board-q* / board:q* actions via entity/thread/fuzzy matching!
+  const nonBoardOpen = open.filter((a) => !isBoardQuestionAction(a));
+  if (nonBoardOpen.length === 0) return [];
 
   const isPaymentOrWireOnly = /\b(?:paid|wired|transferred|funded)\b/i.test(quote) && !/\bsew/i.test(quote);
 
   if (entityTokens.length > 0) {
-    const tokenMatches = open.filter((a) => {
+    const tokenMatches = nonBoardOpen.filter((a) => {
       const idFields = `${a.action_id} ${a.dedupe_key ?? ''} ${a.source_ref}`;
       const idEntities = extractDistinctOrderEntities(idFields);
       const whatEntities = extractDistinctOrderEntities(a.what);
       const bundlesSewingWithOtherWork = isPaymentOrWireOnly && /\bsew\b.+\s(?:&|and|\/)\s/i.test(a.what);
+      const bundlesSampleOrCutWork = /\b(?:sew|samples?|cut\s+ticket)\b/i.test(a.what) && /[&/]/.test(a.what);
 
       return entityTokens.some((tok) => {
         const low = tok.trim().toLowerCase();
@@ -259,7 +384,7 @@ function findMatchingOpenActions(
         // Match on action.what ONLY if this entity is the sole distinct PO/order/invoice in action.what
         const canon = canonicalOrderEntity(tok);
         if (canon) {
-          return !bundlesSewingWithOtherWork && whatEntities.length === 1 && whatEntities[0] === canon;
+          return !bundlesSewingWithOtherWork && !bundlesSampleOrCutWork && whatEntities.length === 1 && whatEntities[0] === canon;
         }
         return false;
       });
@@ -270,10 +395,14 @@ function findMatchingOpenActions(
   }
 
   if (hintThreadId) {
-    const threadActions = open.filter((a) => a.thread_id === hintThreadId && extractDistinctOrderEntities(a.what).length <= 1);
+    const threadActions = nonBoardOpen.filter((a) => a.thread_id === hintThreadId && extractDistinctOrderEntities(a.what).length <= 1);
     if (threadActions.length === 1 && /^(?:done|completed|resolved|closed|dropped|not\s+mine)\b/i.test(quote)) {
       return threadActions;
     }
+  }
+
+  if (!allowFuzzyForDonePrefix) {
+    return [];
   }
 
   const words = quote
@@ -282,7 +411,7 @@ function findMatchingOpenActions(
     .filter((w) => w.length >= 4 && !['already', 'done', 'paid', 'wired', 'sent', 'that', 'this', 'with', 'from', 'have', 'been'].includes(w));
   if (words.length === 0) return [];
 
-  const scored = open
+  const scored = nonBoardOpen
     .filter((a) => extractDistinctOrderEntities(a.what).length <= 1)
     .map((a) => {
       const hay = `${a.action_id} ${a.thread_id} ${a.what} ${a.why_important} ${a.dedupe_key ?? ''}`.toLowerCase();
@@ -344,6 +473,36 @@ export function ingestFeedback(
       overrides: [],
       conflicts: [],
       receipt_line: 'Duplicate feedback (already recorded).',
+      terminal: true,
+      spine_event_ids: [],
+    };
+  }
+
+  // 0. Record-only / automated EOD reconciliation / software deploy verification guard:
+  // Never auto-close ops_actions, never wipe ops_threads.recent_deltas_json, and never synthesize bogus cash/order_state slug facts.
+  if (isRecordOnlyOrAutomatedRelay(quote)) {
+    const revNow = getCurrentRev(db);
+    db.prepare(`
+      INSERT OR IGNORE INTO ops_events (
+        rev, occurred_at, actor, surface, event_kind, summary_line, verbatim_quote, idempotency_key
+      ) VALUES (?, ?, ?, ?, 'intake_record_only', ?, ?, ?)
+    `).run(
+      revNow,
+      nowIso,
+      actor,
+      surface,
+      `Record-only relay (0 state mutations): ${quote.slice(0, 240)}`,
+      quote,
+      idemKey,
+    );
+    return {
+      ok: true,
+      rev: revNow,
+      classification: 'record_only',
+      mutations_applied: 0,
+      overrides: [],
+      conflicts: [],
+      receipt_line: `Record-only relay logged without state mutation (rev ${revNow})`,
       terminal: true,
       spine_event_ids: [],
     };
@@ -513,25 +672,38 @@ export function ingestFeedback(
   }
 
   // -------------------------------------------------------------------------
-  // 4. Action / Thread completions, Board answers, payments, cuts, wires
+  // 4. Action / Thread completions, Board answers, payments, receipts, cuts, wires
   // -------------------------------------------------------------------------
   if (mutations.length === 0) {
-    const boardAnswer = quote.match(/^\[board\]\s*q(\d+)\s*[:—-]\s*(.+)/i)
-      ?? quote.match(/\bboard:q(\d+)\s*[:—-]\s*(.+)/i);
+    const boardQ = parseBoardQuestionAnswer(quote);
     const donePrefix = quote.match(/^(?:done|completed|resolved|closed|dropped|not\s+mine)\s*[:—-]\s*(.+)/i);
-    const alreadyVerb = /\balready\s+(?:cut|paid|sent|shipped|done|wired|ordered|approved|handled|closed|billed|invoiced)\b/i.test(quote);
-    const paidMatch = quote.match(/\b(?:paid|wired|transferred|funded)\s+(.+?)\s*(\$[0-9][0-9,.]*\s*[km]?)/i)
-      ?? quote.match(/(\$[0-9][0-9,.]*\s*[km]?)\s+(?:paid|wired|transferred)\b/i);
-    const shortCompletion = /^(?:wired|sent|approved|cut|shipped)\b/i.test(quote);
+    const completionInfo = (!boardQ && !donePrefix)
+      ? extractAffirmativeCompletionInfo(quote)
+      : { affirmative: false, clauses: [] as string[] };
 
-    const matchedActions = findMatchingOpenActions(db, quote, entityTokens, req.hint_thread_id);
-    const isEntityCompletion = matchedActions.length > 0 && (boardAnswer || donePrefix || alreadyVerb || paidMatch || shortCompletion);
+    const completionClauseText = donePrefix ? quote : completionInfo.clauses.join(' ; ');
+    const filteredCallerRefs = (req.entity_refs ?? []).filter((ref) => {
+      if (typeof ref !== 'string' || !ref.trim()) return false;
+      const re = buildEntityTokenRegex(ref);
+      return !re.test(quote) || re.test(completionClauseText);
+    });
+    const completionTokens = boardQ
+      ? entityTokens
+      : (donePrefix ? entityTokens : extractEntityTokens(completionClauseText, filteredCallerRefs));
 
-    if (boardAnswer || donePrefix || alreadyVerb || paidMatch || shortCompletion || isEntityCompletion) {
+    if (boardQ || donePrefix || completionInfo.affirmative) {
       classification = 'completion_or_resolution';
       const isDropped = /^(?:dropped|not\s+mine)\s*[:—-]/i.test(quote);
       const actionStatus = isDropped ? 'dropped' : 'done';
       const resStatus = /^not\s+mine/i.test(quote) ? 'not_mine' : (isDropped ? 'dropped' : 'done');
+
+      const matchedActions = findMatchingOpenActions(
+        db,
+        quote,
+        completionTokens,
+        req.hint_thread_id,
+        Boolean(donePrefix),
+      );
 
       for (const act of matchedActions) {
         mutations.push({
@@ -543,19 +715,19 @@ export function ingestFeedback(
         });
       }
 
-      if (boardAnswer) {
-        const qId = `board:q${boardAnswer[1]}`;
+      if (boardQ) {
         mutations.push({
           op: 'resolve_item',
-          item_id: qId,
+          item_id: boardQ.dedupeKey,
+          aliases: [boardQ.actionId, `q${boardQ.qNum}`],
           status: 'done',
           resolution_note: quote,
         });
         mutations.push({
           op: 'upsert_fact',
-          fact_key: `decision:board_q${boardAnswer[1]}`,
+          fact_key: `decision:board_q${boardQ.qNum}`,
           category: 'decision',
-          value: boardAnswer[2]!.trim(),
+          value: boardQ.answerText,
           value_display: quote,
           authority_tier: defaultTier,
           source: surface,
@@ -582,38 +754,54 @@ export function ingestFeedback(
             op: 'resolve_item',
             item_id: primary.dedupe_key ?? primary.action_id,
             aliases: primary.dedupe_key ? [primary.action_id] : [],
-            entity_ref: entityTokens[0] ?? null,
+            entity_ref: completionTokens[0] ?? (donePrefix ? entityTokens[0] : null) ?? null,
             status: resStatus,
             resolution_note: quote,
           });
         }
       }
 
-      const matchedThread = findMatchingThread(db, quote, req.hint_thread_id, entityTokens);
-      if (paidMatch || alreadyVerb || shortCompletion) {
-        const cat: FactCategory = paidMatch ? 'cash' : 'order_state';
-        const keySlug = entityTokens[0] ? slugify(entityTokens[0], 28) : slugify(quote, 28);
-        mutations.push({
-          op: 'upsert_fact',
-          fact_key: `${cat}:${keySlug}`,
-          category: cat,
-          value: quote,
-          value_display: quote,
-          authority_tier: defaultTier,
-          source: surface,
-          verbatim_quote: quote,
-          thread_id: matchedThread?.thread_id ?? null,
-          ttl_days: 30,
-        });
+      const matchedThread = findMatchingThread(db, quote, req.hint_thread_id, completionTokens);
+      if (!boardQ) {
+        const isPaymentWithAmount = /\b(?:paid|wired|transferred|funded)\b/i.test(completionClauseText)
+          && /\$[0-9][0-9,.]*\s*[km]?/i.test(completionClauseText);
+        const isSampleAlreadyCut = /\balready\s+cut\b/i.test(completionClauseText);
+        const primaryEntity = completionTokens[0] ?? (donePrefix ? entityTokens[0] : null) ?? null;
+
+        if (isPaymentWithAmount || primaryEntity || isSampleAlreadyCut) {
+          const cat: FactCategory = isPaymentWithAmount ? 'cash' : 'order_state';
+          const keySlug = primaryEntity ? slugify(primaryEntity, 28) : slugify(completionClauseText, 28);
+          mutations.push({
+            op: 'upsert_fact',
+            fact_key: `${cat}:${keySlug}`,
+            category: cat,
+            value: quote,
+            value_display: quote,
+            authority_tier: defaultTier,
+            source: surface,
+            verbatim_quote: quote,
+            thread_id: matchedThread?.thread_id ?? null,
+            ttl_days: 30,
+          });
+        }
       }
       if (matchedThread && matchedActions.length === 0) {
         const existingDeltas = (() => {
           try { return JSON.parse(matchedThread.recent_deltas_json) as string[]; } catch { return []; }
         })();
+        const existingRefs = (() => {
+          try {
+            const p = JSON.parse(matchedThread.external_refs_json) as unknown;
+            return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : [];
+          } catch {
+            return [];
+          }
+        })();
         mutations.push({
           op: 'upsert_thread',
           thread_id: matchedThread.thread_id,
           recent_deltas: [...existingDeltas, `[${nowIso.slice(0, 10)}] ${quote}`].slice(-2),
+          external_refs: capExternalRefs([...existingRefs, ...completionTokens], MAX_THREAD_EXTERNAL_REFS),
           verbatim_quote: quote,
         });
       }
@@ -639,10 +827,19 @@ export function ingestFeedback(
           return [];
         }
       })();
+      const existingRefs = (() => {
+        try {
+          const p = JSON.parse(matchedThread.external_refs_json) as unknown;
+          return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : [];
+        } catch {
+          return [];
+        }
+      })();
       mutations.push({
         op: 'upsert_thread',
         thread_id: matchedThread.thread_id,
         recent_deltas: [...existingDeltas, `[${nowIso.slice(0, 10)}] ${quote}`].slice(-2),
+        external_refs: capExternalRefs([...existingRefs, ...entityTokens], MAX_THREAD_EXTERNAL_REFS),
         verbatim_quote: quote,
       });
       receiptSummary = `Attached milestone to thread ${matchedThread.thread_id}`;

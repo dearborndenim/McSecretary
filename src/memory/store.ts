@@ -29,6 +29,22 @@ import { compileWorkingMemory } from './compiler.js';
 
 export const STORY_SO_FAR_MAX = 600;
 export const MAX_RECENT_DELTAS = 2;
+export const MAX_THREAD_EXTERNAL_REFS = 16;
+
+export function capExternalRefs(refs: string[], maxRefs = MAX_THREAD_EXTERNAL_REFS): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of refs) {
+    const clean = String(raw ?? '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    unique.push(clean);
+  }
+  if (unique.length <= maxRefs) return unique;
+  const keepHead = Math.min(4, maxRefs);
+  const keepTail = maxRefs - keepHead;
+  return [...unique.slice(0, keepHead), ...unique.slice(-keepTail)];
+}
 
 export const CANONICAL_ANTI_ECHO_RULES: readonly string[] = [
   "HTTP 200 on /spine/events IS your receipt. NEVER send a message, report, or task just to say 'Got it', 'Confirmed', 'Recorded', or 'Acknowledged'.",
@@ -501,9 +517,12 @@ export function applyMemoryBatch(
           ? parseStringArrayJson(m.recent_deltas_json, m.recent_deltas).slice(-MAX_RECENT_DELTAS)
           : parseStringArrayJson(existing?.recent_deltas_json, undefined).slice(-MAX_RECENT_DELTAS);
 
-        const externalRefs = (m.external_refs !== undefined || m.external_refs_json !== undefined)
-          ? parseStringArrayJson(m.external_refs_json, m.external_refs)
-          : parseStringArrayJson(existing?.external_refs_json, undefined);
+        const externalRefs = capExternalRefs(
+          (m.external_refs !== undefined || m.external_refs_json !== undefined)
+            ? parseStringArrayJson(m.external_refs_json, m.external_refs)
+            : parseStringArrayJson(existing?.external_refs_json, undefined),
+          MAX_THREAD_EXTERNAL_REFS,
+        );
 
         const storySoFar = typeof m.story_so_far === 'string' && m.story_so_far.trim() && m.recent_deltas === undefined && m.recent_deltas_json === undefined
           ? capChars(m.story_so_far, STORY_SO_FAR_MAX)
@@ -1070,7 +1089,7 @@ export function applyMemoryBatch(
         `).run(nowIso, rev, nowIso, factKey);
 
         const after = db.prepare('SELECT * FROM ops_facts WHERE fact_key = ?').get(factKey) as OpsFactRow;
-        recordOpsEvent(db, {
+        const eventId = recordOpsEvent(db, {
           rev,
           occurred_at: nowIso,
           actor,
@@ -1083,6 +1102,26 @@ export function applyMemoryBatch(
           summary_line: `Tombstoned fact ${factKey}`,
           idempotency_key: itemIdem,
         });
+        if (existing.valid_until === null) {
+          db.prepare(`
+            INSERT INTO ops_fact_versions (
+              fact_key, category, value_json, value_display, authority_tier,
+              source, verbatim_quote, verified_at, valid_from, valid_until, superseded_by_event_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            existing.fact_key,
+            existing.category,
+            existing.value_json,
+            existing.value_display,
+            existing.authority_tier,
+            existing.source,
+            existing.verbatim_quote,
+            existing.verified_at,
+            existing.valid_from,
+            nowIso,
+            eventId,
+          );
+        }
         applied++;
         continue;
       }

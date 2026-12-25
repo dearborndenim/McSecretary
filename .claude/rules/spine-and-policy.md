@@ -3,6 +3,8 @@ paths:
   - "src/spine/**"
   - "src/memory/**"
   - "scripts/policy-*"
+  - "scripts/apply-authority.sh"
+  - "scripts/apply-authority.js"
 ---
 # Spine, `AGENT_POLICY`, Built-In Hands & Operational Memory
 

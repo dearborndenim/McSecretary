@@ -10,7 +10,11 @@ import {
   compileTelegramMemoryBlock,
   compileWorkingMemory,
 } from '../../src/memory/compiler.js';
-import { runMemoryGc } from '../../src/memory/gc.js';
+import {
+  MAX_OPS_EVENTS,
+  MAX_OPS_FACT_VERSIONS,
+  runMemoryGc,
+} from '../../src/memory/gc.js';
 import { ingestFeedback } from '../../src/memory/intake.js';
 import {
   getCurrentRev,
@@ -22,6 +26,7 @@ import {
   type OpsThreadRow,
 } from '../../src/memory/schema.js';
 import {
+  MAX_THREAD_EXTERNAL_REFS,
   STORY_SO_FAR_MAX,
   applyMemoryBatch,
   getMemoryChanges,
@@ -1107,5 +1112,299 @@ describe('Operational Working Memory Spine (Rule 7 Suite)', () => {
 
     const bundledAfter1049 = db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:alake-wave1-sew-and-receive'").get() as { status: string };
     expect(bundledAfter1049.status).toBe('ready');
+  });
+
+  it('regression: blocks false action closures & thread-delta wipes on record-only/EOD/deploy relays & negated verbs while preserving real completions & board Q# answers', () => {
+    applyMemoryBatch(db, {
+      actor: 'robert',
+      surface: 'seed',
+      idempotency_key: 'relay-negation-seed',
+      mutations: [
+        {
+          op: 'upsert_goal',
+          goal_id: 'init:dearborn-core-stock',
+          kind: 'initiative',
+          title: 'Dearborn Core Stock',
+          target_metric: 'Core restock',
+          brand_id: 'dearborn-denim',
+          status: 'active',
+        },
+        {
+          op: 'upsert_thread',
+          thread_id: 'thread:dearborn-core-restock',
+          goal_id: 'init:dearborn-core-stock',
+          title: 'Dearborn Core Restock & Parras PO 1004',
+          brand_id: 'dearborn-denim',
+          stage: 'in_transit',
+          status: 'active',
+          anchor_sentence: 'Parras PO 1004 denim inbound for Dearborn core restock.',
+          recent_deltas: ['[2026-12-22] Parras confirmed Dec 23 border pickup'],
+          external_refs: ['PO 1004'],
+          impact_usd: 250_000,
+        },
+        {
+          op: 'upsert_action',
+          action_id: 'act:receive-po-1004',
+          thread_id: 'thread:dearborn-core-restock',
+          what: 'Receive Parras PO 1004 denim rolls at Arthington',
+          status: 'ready',
+          impact_usd: 45_000,
+        },
+        {
+          op: 'upsert_action',
+          action_id: 'act:pay-po-1003',
+          thread_id: 'thread:dearborn-core-restock',
+          what: 'Pay PO 1003 deposit',
+          status: 'ready',
+          impact_usd: 3_200,
+        },
+        {
+          op: 'upsert_action',
+          action_id: 'act:pay-inv-1744',
+          thread_id: 'thread:dearborn-core-restock',
+          what: 'Pay freight Invoice #1744',
+          status: 'ready',
+          impact_usd: 1_850,
+        },
+        {
+          op: 'upsert_action',
+          action_id: 'act:pay-cst-7844',
+          thread_id: 'thread:dearborn-core-restock',
+          what: 'Pay CST bond Invoice #7844',
+          status: 'ready',
+          impact_usd: 420,
+        },
+        {
+          op: 'upsert_action',
+          action_id: 'act:board-q30',
+          thread_id: 'thread:dearborn-core-restock',
+          what: 'Approve buying pocket cards for Dearborn Denim floor?',
+          status: 'needs_robert',
+          dedupe_key: 'board:q30',
+          attempts: 1,
+        },
+      ],
+    }, T0);
+
+    const beforeThread = db.prepare("SELECT recent_deltas_json FROM ops_threads WHERE thread_id = 'thread:dearborn-core-restock'").get() as { recent_deltas_json: string };
+
+    // 1. Record-only relay + EOD reconciliation relay + Shipped-and-verified-live software deploy summary
+    const rel1 = ingestFeedback(db, {
+      quote: 'Record-only relay: daily purchasing summary — change no PO status. Nothing placed, paid, cancelled or changed. Open: PO 1004 ($14,200).',
+      actor: 'bot:grok-chief',
+      surface: 'spine_intake',
+    }, T1);
+    expect(rel1.classification).toBe('record_only');
+    expect(rel1.mutations_applied).toBe(0);
+
+    const rel2 = ingestFeedback(db, {
+      quote: 'RELAY: End of day daily reconciliation — PO 1004 ($14,200) still in transit; nothing paid or settled.',
+      actor: 'bot:grok-chief',
+      surface: 'spine_intake',
+    }, T1);
+    expect(rel2.classification).toBe('record_only');
+    expect(rel2.mutations_applied).toBe(0);
+
+    const deployMsg = ingestFeedback(db, {
+      quote: 'Shipped and verified live: (1) dearborn-ai-agents PR #39 voice webhook fix, (2) purchase-order-receiver status check',
+      actor: 'robert',
+      surface: 'terminal',
+    }, T1);
+    expect(deployMsg.classification).toBe('record_only');
+    expect(deployMsg.mutations_applied).toBe(0);
+
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:receive-po-1004'").get() as { status: string }).status).toBe('ready');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-inv-1744'").get() as { status: string }).status).toBe('ready');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:board-q30'").get() as { status: string }).status).toBe('needs_robert');
+    const afterRelaysThread = db.prepare("SELECT recent_deltas_json FROM ops_threads WHERE thread_id = 'thread:dearborn-core-restock'").get() as { recent_deltas_json: string };
+    expect(afterRelaysThread.recent_deltas_json).toBe(beforeThread.recent_deltas_json);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM ops_facts WHERE fact_key LIKE 'cash:po_%' OR fact_key LIKE 'order_state:shipped_and_verified_live%'").get() as { n: number }).n).toBe(0);
+
+    // 2. Clause-level negated verbs, questions (including space before '?'), and "CST, Inc." abbreviations must NOT trigger completion_or_resolution
+    for (const neg of [
+      'Nothing placed, paid, cancelled or changed on PO 1004',
+      'Invoice #1744 not paid yet',
+      'PO 1004 was never sent by carrier',
+      'No wire paid or transferred for Invoice #1744',
+      'Nothing to CST, Inc. on Invoice #7844 was paid.',
+      'Was Invoice #1744 paid ?',
+    ]) {
+      const negRes = ingestFeedback(db, { quote: neg, actor: 'robert', surface: 'terminal' }, T1);
+      expect(negRes.classification).not.toBe('completion_or_resolution');
+    }
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:receive-po-1004'").get() as { status: string }).status).toBe('ready');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-po-1003'").get() as { status: string }).status).toBe('ready');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-inv-1744'").get() as { status: string }).status).toBe('ready');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-cst-7844'").get() as { status: string }).status).toBe('ready');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:board-q30'").get() as { status: string }).status).toBe('needs_robert');
+
+    // 3. Real completions (including "RELAY from Chief:", mixed negated + affirmative clauses, ", not PO 1003", and "CST, Inc. $1,000.00") close cleanly
+    const paid1744 = ingestFeedback(db, {
+      quote: 'Not sure about PO 1003, but RELAY from Chief: Robert says paid Invoice #1744, not PO 1003',
+      actor: 'robert',
+      surface: 'terminal',
+      entity_refs: ['PO 1003', 'Invoice #1744'],
+    }, T2);
+    expect(paid1744.classification).toBe('completion_or_resolution');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-inv-1744'").get() as { status: string }).status).toBe('done');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-po-1003'").get() as { status: string }).status).toBe('ready');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:board-q30'").get() as { status: string }).status).toBe('needs_robert');
+
+    const cstPaid = ingestFeedback(db, {
+      quote: 'Not sure about PO 1003, we paid CST, Inc. $1,000.00 for Invoice #7844',
+      actor: 'robert',
+      surface: 'terminal',
+      entity_refs: ['PO 1003', 'Invoice #7844'],
+    }, T2);
+    expect(cstPaid.classification).toBe('completion_or_resolution');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-cst-7844'").get() as { status: string }).status).toBe('done');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:pay-po-1003'").get() as { status: string }).status).toBe('ready');
+    expect(db.prepare("SELECT 1 FROM ops_facts WHERE fact_key = 'cash:invoice_7844'").get()).toBeDefined();
+
+    const rec1004 = ingestFeedback(db, { quote: 'Received PO 1004', actor: 'robert', surface: 'terminal' }, T2);
+    expect(rec1004.classification).toBe('completion_or_resolution');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:receive-po-1004'").get() as { status: string }).status).toBe('done');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:board-q30'").get() as { status: string }).status).toBe('needs_robert');
+
+    // Generic Done: on same thread with word overlap ("Dearborn pocket cards") must NOT close act:board-q30
+    ingestFeedback(db, {
+      quote: 'Done: Dearborn pocket cards count',
+      actor: 'robert',
+      surface: 'terminal',
+      hint_thread_id: 'thread:dearborn-core-restock',
+    }, T2);
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:board-q30'").get() as { status: string }).status).toBe('needs_robert');
+
+    // Explicit "[board] Q#30 yes, buy pocket cards" closes act:board-q30
+    const board30 = ingestFeedback(db, { quote: '[board] Q#30 yes, buy pocket cards', actor: 'robert', surface: 'terminal' }, T2);
+    expect(board30.classification).toBe('completion_or_resolution');
+    expect((db.prepare("SELECT status FROM ops_actions WHERE action_id = 'act:board-q30'").get() as { status: string }).status).toBe('done');
+    expect((db.prepare("SELECT status FROM ops_resolutions WHERE item_id = 'board:q30'").get() as OpsResolutionRow).status).toBe('done');
+  });
+
+  it('regression: runMemoryGc evicts >14d quarantined / >7d tombstoned non-pinned facts, preserves robert_direct & hold facts, and caps history & external_refs', () => {
+    const nowGc = '2026-12-25T18:00:00.000Z';
+    const manyRefs = Array.from({ length: 24 }, (_, i) => `PO ${4001 + i}`);
+
+    applyMemoryBatch(db, {
+      actor: 'robert',
+      surface: 'test',
+      idempotency_key: 'gc-eviction-spine',
+      mutations: [
+        {
+          op: 'upsert_thread',
+          thread_id: 'thread:ref-cap',
+          goal_id: 'goal:2027-profit-500k',
+          title: 'Ref Cap Thread',
+          stage: 'active',
+          status: 'active',
+          anchor_sentence: 'Capping external refs.',
+          external_refs: manyRefs,
+          review_after: '2027-01-20T00:00:00.000Z',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'order_state:evict_quar_15d',
+          category: 'order_state',
+          value: 'stale',
+          value_display: 'Evict >14d quarantined',
+          authority_tier: 'agent_inferred',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'inventory:evict_tomb_8d',
+          category: 'inventory',
+          value: 5,
+          value_display: 'Evict >7d tombstoned',
+          authority_tier: 'staff_verified',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'order_state:keep_quar_5d',
+          category: 'order_state',
+          value: 'recent',
+          value_display: 'Keep <14d quarantined',
+          authority_tier: 'agent_inferred',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'decision:keep_robert_20d',
+          category: 'decision',
+          value: 'robert',
+          value_display: 'Preserve robert_direct',
+          authority_tier: 'robert_direct',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'hold:keep_hold_20d',
+          category: 'hold',
+          value: 'hold',
+          value_display: 'Preserve hold category',
+          authority_tier: 'agent_inferred',
+        },
+        {
+          op: 'upsert_fact',
+          fact_key: 'metric:keep_pinned_20d',
+          category: 'metric',
+          value: 99,
+          value_display: 'Preserve pinned_tier0',
+          authority_tier: 'live_api',
+          pinned_tier0: 1,
+        },
+      ],
+    }, nowGc);
+
+    const cappedOnWrite = JSON.parse(
+      (db.prepare("SELECT external_refs_json FROM ops_threads WHERE thread_id = 'thread:ref-cap'").get() as { external_refs_json: string }).external_refs_json,
+    ) as string[];
+    expect(cappedOnWrite).toHaveLength(MAX_THREAD_EXTERNAL_REFS);
+    expect(cappedOnWrite.slice(0, 4)).toEqual(['PO 4001', 'PO 4002', 'PO 4003', 'PO 4004']);
+    expect(cappedOnWrite[15]).toBe('PO 4024');
+
+    // Inject raw 24-element refs to verify GC trims pre-existing bloated rows too
+    db.prepare("UPDATE ops_threads SET external_refs_json = ? WHERE thread_id = 'thread:ref-cap'").run(JSON.stringify(manyRefs));
+
+    db.prepare("UPDATE ops_facts SET quarantined_at = '2026-12-05T00:00:00.000Z', quarantine_reason = 'TTL_EXPIRED' WHERE fact_key IN ('order_state:evict_quar_15d', 'decision:keep_robert_20d', 'hold:keep_hold_20d', 'metric:keep_pinned_20d')").run();
+    db.prepare("UPDATE ops_facts SET quarantined_at = '2026-12-20T00:00:00.000Z', quarantine_reason = 'TTL_EXPIRED' WHERE fact_key = 'order_state:keep_quar_5d'").run();
+    db.prepare("UPDATE ops_facts SET valid_until = '2026-12-10T00:00:00.000Z' WHERE fact_key = 'inventory:evict_tomb_8d'").run();
+
+    db.transaction(() => {
+      const insEv = db.prepare(`
+        INSERT INTO ops_events (rev, occurred_at, actor, surface, event_kind, summary_line, idempotency_key)
+        VALUES (1, ?, 'bot', 'test', 'bulk_ev', 'bulk', ?)
+      `);
+      const insFv = db.prepare(`
+        INSERT INTO ops_fact_versions (fact_key, category, value_json, value_display, authority_tier, source, verified_at, valid_from, valid_until, superseded_by_event_id)
+        VALUES ('metric:bulk', 'metric', '1', '1', 'live_api', 'test', ?, ?, ?, 0)
+      `);
+      for (let i = 0; i < 2520; i++) {
+        const ts = i < 5 ? '2026-10-01T00:00:00.000Z' : '2026-12-24T00:00:00.000Z';
+        insEv.run(ts, `spine-bulk-ev-${i}`);
+        insFv.run(ts, ts, ts);
+      }
+    })();
+
+    const gc = runMemoryGc(db, nowGc);
+    expect(gc.evicted_facts).toBe(2);
+    expect(gc.trimmed_thread_refs).toBe(1);
+    expect(gc.pruned_events).toBeGreaterThan(20);
+    expect(gc.pruned_fact_versions).toBeGreaterThan(20);
+
+    expect(db.prepare("SELECT 1 FROM ops_facts WHERE fact_key = 'order_state:evict_quar_15d'").get()).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM ops_facts WHERE fact_key = 'inventory:evict_tomb_8d'").get()).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM ops_fact_versions WHERE fact_key = 'order_state:evict_quar_15d'").get()).toBeDefined();
+
+    expect(db.prepare("SELECT 1 FROM ops_facts WHERE fact_key = 'order_state:keep_quar_5d'").get()).toBeDefined();
+    expect(db.prepare("SELECT 1 FROM ops_facts WHERE fact_key = 'decision:keep_robert_20d'").get()).toBeDefined();
+    expect(db.prepare("SELECT 1 FROM ops_facts WHERE fact_key = 'hold:keep_hold_20d'").get()).toBeDefined();
+    expect(db.prepare("SELECT 1 FROM ops_facts WHERE fact_key = 'metric:keep_pinned_20d'").get()).toBeDefined();
+
+    expect((db.prepare('SELECT COUNT(*) AS n FROM ops_events').get() as { n: number }).n).toBeLessThanOrEqual(MAX_OPS_EVENTS);
+    expect((db.prepare("SELECT COUNT(*) AS n FROM ops_events WHERE occurred_at < '2026-11-01T00:00:00.000Z'").get() as { n: number }).n).toBe(0);
+    expect((db.prepare('SELECT COUNT(*) AS n FROM ops_fact_versions').get() as { n: number }).n).toBeLessThanOrEqual(MAX_OPS_FACT_VERSIONS);
+    const trimmed = JSON.parse(
+      (db.prepare("SELECT external_refs_json FROM ops_threads WHERE thread_id = 'thread:ref-cap'").get() as { external_refs_json: string }).external_refs_json,
+    ) as string[];
+    expect(trimmed).toHaveLength(MAX_THREAD_EXTERNAL_REFS);
   });
 });
